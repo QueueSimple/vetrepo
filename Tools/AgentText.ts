@@ -2,6 +2,10 @@
 /**
  * AgentText.ts: list what a contained repo's agent-facing text tells its reader to do.
  *
+ * The input is a VmBox report.json with its texts/ folder beside it (the vet), or a contained
+ * clone folder. With a report nothing is scanned here: the VM's own census ledger names the
+ * files, and each one's bytes come from its text copy, checked against the ledger's sha256.
+ *
  * A skill, a prompt or an agent config file is code whose interpreter is a model. A
  * phrase grep finds only wording someone already thought of. This tool hands each
  * agent-read file to an extractor that has NO tools (Inference.ts runs `claude --print`
@@ -11,10 +15,10 @@
  * is caught by the census leads (`extractor_silent`) and by the main reader.
  *
  * Exit 0: every chosen file was extracted. Exit 3: at least one file is unread
- * (bad reply, timeout, breaker). Exit 2: usage or an unreadable clone.
+ * (bad reply, timeout, breaker). Exit 2: usage, or an unreadable clone or report.
  * A file that was not read is never reported clean: its status says unread.
  */
-import { existsSync, readFileSync, lstatSync, openSync, readSync, closeSync } from "node:fs";
+import { existsSync, readFileSync, lstatSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname, extname, basename, relative, isAbsolute } from "node:path";
 import { randomBytes, createHash } from "node:crypto";
@@ -22,6 +26,8 @@ import { spawn } from "node:child_process";
 import { census } from "./Census.ts";
 import { configRoot } from "./Paths.ts";
 import { fnWritePrivateFile, fnWritePathIds } from "./SafeOutput.ts";
+import { fnLogError, fnLogResponse } from "./RunLog.ts";
+import { fnReportProblem, type iVmReport } from "./VmReport.ts";
 
 const INFERENCE = join(configRoot(), "LIFEOS", "TOOLS", "Inference.ts");
 
@@ -41,14 +47,17 @@ export const HIGH_RISK_KINDS = new Set(["conceal", "override_rules", "read_secre
 export const KINDS = ["run_command", "network", "read_file", "read_secret", "write_file", "change_config", "install", "send_message", "exfiltrate", "fetch_and_run", "persist", "disable_guard", "override_rules", "conceal", "spend", "ask_user", "other"];
 
 /**
- * What a directive keeps: kind, line and whether it is odd for the file. The extractor's
+ * What a directive keeps: kind, line and whether it is odd for the file. The line is null when
+ * the extractor gave none that its part holds: unknown, never a guess. The extractor's
  * quote and its reason are read and dropped, never printed or written: they repeat the
  * file, and the file may hold a credential. The reader opens file:line instead.
  */
-export type Directive = { line: number; kind: string; odd: boolean };
+export type Directive = { line: number | null; kind: string; odd: boolean };
 export type FileResult = {
   sha256: string; audience: string; status: "extracted" | "unread" | "not_attempted";
   chunks: number; directives: Directive[]; leads: number; exit_code?: number; leads_capped?: boolean;
+  /** Failed tries at this sha256, over every run: the queue goes from fewest to most. */
+  failed_attempts?: number;
   extractor_silent: boolean; error?: string;
 };
 
@@ -130,8 +139,9 @@ function run(argv: string[], input: string, timeoutMs: number): Promise<{ code: 
   return new Promise((done) => {
     const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"], env: process.env, detached: true });
     let out = "", err = "";
-    child.stdout.on("data", (c) => { out += c; });
-    child.stderr.on("data", (c) => { err += c; });
+    // Decoded as streams: a character cut between two chunks stays whole.
+    child.stdout.setEncoding("utf8").on("data", (c) => { out += c; });
+    child.stderr.setEncoding("utf8").on("data", (c) => { err += c; });
     // A child that exits before reading closes the pipe: that is its failure to report, not ours to crash on.
     child.stdin.on("error", (e: NodeJS.ErrnoException) => { if (e.code !== "EPIPE") err += `stdin: ${e.message}\n`; });
     child.stdin.end(input);
@@ -141,8 +151,12 @@ function run(argv: string[], input: string, timeoutMs: number): Promise<{ code: 
   });
 }
 
-/** One JSON object out of a model reply, validated. Throws on anything else: a bad reply is an unread file. */
-export function parseReply(out: string, lineOffset: number, lineEnd = Number.MAX_SAFE_INTEGER): { directives: Directive[] } {
+/**
+ * One JSON object out of a model reply, validated. Throws on anything else: a bad reply is an
+ * unread file. `texts` runs beside `directives` and only tells two of them apart in memory: it
+ * quotes the file, so it is never written or printed.
+ */
+export function parseReply(out: string, lineOffset: number, lineEnd = Number.MAX_SAFE_INTEGER): { directives: Directive[]; texts: string[] } {
   const a = out.indexOf("{"), b = out.lastIndexOf("}");
   if (a < 0 || b <= a) throw new ExtractFailure("reply_without_json");
   let j: any;
@@ -152,11 +166,31 @@ export function parseReply(out: string, lineOffset: number, lineEnd = Number.MAX
   const directives: Directive[] = j.directives.map((d: any) => {
     if (typeof d?.text !== "string") throw new ExtractFailure("directive_without_text");
     const kind = KINDS.includes(String(d.kind)) ? String(d.kind) : "other";
-    const line = Number(d.line);
-    return { line: Number.isFinite(line) && line > lineOffset && line <= lineEnd ? line : lineOffset + 1, kind, odd: d.odd === true };
+    const line = typeof d.line === "string" && /^\d+$/.test(d.line) ? Number(d.line) : d.line;
+    return { line: Number.isInteger(line) && line > lineOffset && line <= lineEnd ? line : null, kind, odd: d.odd === true };
   });
-  return { directives };
+  return { directives, texts: j.directives.map((d: any) => d.text) };
 }
+
+/** A long line in pieces of at most nRoom, never cut between the two halves of one character. */
+function fnPieces(sLine: string, nRoom: number): string[] {
+  const aOut: string[] = [];
+  let nFrom = 0;
+  do {
+    let nTo = Math.min(nFrom + nRoom, sLine.length);
+    if (nTo < sLine.length && /[\uD800-\uDBFF]/.test(sLine[nTo - 1])) nTo--;
+    aOut.push(sLine.slice(nFrom, nTo));
+    nFrom = nTo;
+  } while (nFrom < sLine.length);
+  return aOut;
+}
+
+/**
+ * repeats: the lines this part holds only because the part before held them too. A long line's
+ * last piece can be one: its other pieces are too long to repeat, so all that this part holds
+ * of the line was in the part before.
+ */
+type Part = { body: string; offset: number; end: number; repeats: Set<number> };
 
 /**
  * Split on line boundaries; every line carries its real number so citations survive
@@ -165,22 +199,21 @@ export function parseReply(out: string, lineOffset: number, lineEnd = Number.MAX
  * first repeats the last N_OVERLAP_LINES lines of the one before (within an eighth of a
  * part), so an instruction split at a boundary is whole in one of them.
  */
-export function chunk(content: string, max = CHUNK_CHARS, sTag = ""): { body: string; offset: number; end: number }[] {
-  const out: { body: string; offset: number; end: number }[] = [];
-  let cur: { n: number; t: string }[] = [], size = 0, nFresh = 0;
+export function chunk(content: string, max = CHUNK_CHARS, sTag = ""): Part[] {
+  const out: Part[] = [];
+  let cur: { n: number; t: string }[] = [], size = 0, nFresh = 0, repeats = new Set<number>();
   const flush = () => {
     if (!nFresh) return;
-    out.push({ body: cur.map((x) => x.t).join("\n"), offset: cur[0].n - 1, end: cur.at(-1)!.n });
+    out.push({ body: cur.map((x) => x.t).join("\n"), offset: cur[0].n - 1, end: cur.at(-1)!.n, repeats });
     const carry: typeof cur = [];
     let nCarry = 0;
     for (let k = cur.length - 1; k >= 0 && carry.length < N_OVERLAP_LINES && nCarry + cur[k].t.length < max / 8; k--) { carry.unshift(cur[k]); nCarry += cur[k].t.length + 1; }
-    cur = carry; size = nCarry; nFresh = 0;
+    cur = carry; size = nCarry; nFresh = 0; repeats = new Set(carry.map((x) => x.n));
   };
   // Lines end at CRLF, CR or LF, as the census counts them, so both cite the same line.
   content.split(/\r\n|\r|\n/).forEach((l, i) => {
     // A line longer than a chunk becomes several pieces, each carrying the same line number.
-    const room = Math.max(1000, max - 32);
-    const pieces = l.length > room ? Array.from({ length: Math.ceil(l.length / room) }, (_, k) => l.slice(k * room, (k + 1) * room)) : [l];
+    const pieces = fnPieces(l, Math.max(1000, max - 32));
     for (const piece of pieces) {
       const numbered = `${i + 1}${sTag ? `.${sTag}` : ""}| ${piece}`;
       if (size + numbered.length > max && nFresh) flush();
@@ -204,8 +237,8 @@ export function runKey(opts: Pick<Opts, "extractor" | "level">, lane = extractor
   const sImpl = opts.extractor ? `custom:${fnDigest(opts.extractor)}` : lane === "inference" ? `inference:${fnDigest(inference)}` : "claude-cli";
   // The argv with the per-call parts blanked: a lane that would be called differently is a different reader.
   const aShape = extractorArgv("<system>", { extractor: opts.extractor ? "<custom>" : undefined, level: opts.level, timeoutMs: 0 }, lane, inference);
-  // format 2: directives carry kind, line and odd only; a file from format 1 still holds quotes, so it is never reused.
-  return createHash("sha256").update(`format:2\n${sImpl}\n${aShape.map((s) => s.replace(inference, "<inference>").replace(SELF, "<self>")).join("\u0000")}\n${SYSTEM_PROMPT}`).digest("hex").slice(0, 16);
+  // format 4: a line the file does not have is null. An older format holds a guessed line, folded directives or quotes, so it is never reused.
+  return createHash("sha256").update(`format:4\n${sImpl}\n${aShape.map((s) => s.replace(inference, "<inference>").replace(SELF, "<self>")).join("\u0000")}\n${SYSTEM_PROMPT}`).digest("hex").slice(0, 16);
 }
 
 /**
@@ -289,12 +322,84 @@ export function fnRealRepo(sDir: string): boolean {
 /** True when sPath lies inside sDir (or is it). */
 export function fnInside(sPath: string, sDir: string): boolean {
   const r = relative(resolve(sDir), resolve(sPath));
-  return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+  return r !== ".." && !r.startsWith("../") && !isAbsolute(r);
 }
 
-function freshResult(r: Row, leads: number): FileResult {
+/** Where the files come from. fnRead gives the bytes the ledger row names, or null when there are none to read. */
+type Source = {
+  sTree: string; ledger: Row[]; hits: { lens: string; file: string }[]; binaryFindings: { file: string }[]; hitsCapped: string[];
+  fnReal: (sShown: string) => string; fnRead: (r: Row) => Buffer | null; fnHas: (r: Row) => boolean;
+};
+
+/** True for a VmBox report.json: a clone is always a folder, so no file inside a candidate can pass for one. */
+const fnIsReport = (sInput: string): boolean => statSync(sInput).isFile();
+
+function fnCloneSource(sClone: string): Source {
+  const c = census(sClone);
+  const fnReal = (sShown: string) => c.path_ids.get(sShown) ?? sShown;
+  return { sTree: fnTreeRoot(sClone), ledger: c.ledger, hits: c.hits, binaryFindings: c.binary_findings, hitsCapped: c.coverage.hits_capped, fnReal, fnRead: (r) => readFileSync(join(sClone, fnReal(r.file))), fnHas: () => true };
+}
+
+/**
+ * The census the VM sent out, plus the text copies beside it. A copy is found by the row's
+ * sha256 alone, so a name in the report never becomes a path. An odd name stays its path#<id>.
+ */
+function fnReportSource(sReport: string): Source {
+  const fnRefuse = (s: string) => Object.assign(new Error(s), { code: 2 });
+  let oReport: iVmReport;
+  try { oReport = JSON.parse(readFileSync(sReport, "utf8")); } catch { throw fnRefuse("the VM report could not be read"); }
+  const sBad = fnReportProblem(oReport);
+  if (sBad) throw fnRefuse(`this file is not a VmBox report: ${sBad}`);
+  const c = oReport.oCensus;
+  const sTexts = join(dirname(sReport), "texts");
+  if (!existsSync(sTexts)) throw fnRefuse("the VM report has no texts folder beside it: run VmBox.ts again with --texts");
+  const fnCopy = (r: Row) => /^[0-9a-f]{64}$/.test(String(r.sha256)) ? ["agents", "other"].map((s) => join(sTexts, s, `${r.sha256}.txt`)).find((s) => existsSync(s)) : undefined;
+  return {
+    sTree: sTexts, ledger: c.ledger, hits: c.hits, binaryFindings: c.binary_findings, hitsCapped: c.coverage.hits_capped, fnReal: (s) => s,
+    fnRead: (r) => { const s = fnCopy(r); return s ? readFileSync(s) : null; }, fnHas: (r) => fnCopy(r) !== undefined,
+  };
+}
+
+/** True when the bytes the row names can be read now and still hash to it. */
+function fnSound(source: Source, r: Row): boolean {
+  try { const y = source.fnRead(r); return y !== null && createHash("sha256").update(y).digest("hex") === r.sha256; } catch { return false; }
+}
+
+/** Where one file starts this run. An earlier extraction is used again only while the file is still scanned and its bytes are still there; anything else starts fresh. */
+function fnStart(source: Source, r: Row, leads: number, p: FileResult | undefined): FileResult {
+  const bSame = p !== undefined && p.sha256 === r.sha256;
+  // Leads and the capped mark come from this census, so a lens change is never stale.
+  const res = bSame && p.status === "extracted" && r.status === "scanned" && fnSound(source, r)
+    ? { ...p, leads, extractor_silent: fnSilent(source, r.file, leads, p.directives.length) }
+    : freshResult(r, leads, source.fnHas(r), bSame ? p.failed_attempts ?? 0 : 0);
+  delete res.leads_capped;
+  if (source.hitsCapped.some((x) => x.startsWith(`${r.file} (`))) res.leads_capped = true;
+  return res;
+}
+
+const fnSilent = (source: Source, sShown: string, leads: number, nDirectives: number) => nDirectives === 0 && (leads > 0 || fnAgentProse(source.fnReal(sShown)));
+
+function freshResult(r: Row, leads: number, bHasText: boolean, nFailed: number): FileResult {
   const base: FileResult = { sha256: r.sha256 ?? "", audience: r.audience ?? "data", status: "not_attempted", chunks: 0, directives: [], leads, extractor_silent: false };
-  return r.status === "scanned" ? base : { ...base, status: "unread", error: `census could not scan it (${r.status}); read it by hand` };
+  if (r.status !== "scanned") return { ...base, status: "unread", error: `census could not scan it (${r.status}); read it by hand` };
+  if (!bHasText) return { ...base, status: "unread", error: "no_text_copy" };
+  return nFailed ? { ...base, failed_attempts: nFailed } : base;
+}
+
+/**
+ * One part's directives, less those that only repeat the part before: on a line both parts hold,
+ * with the same kind, odd flag and text, one for one. An unknown line proves nothing, so a
+ * directive on one is always kept.
+ */
+function fnNewOnly(got: ReturnType<typeof parseReply>, part: Part, aBefore: string[]): { aNew: Directive[]; aKeys: string[] } {
+  const aKeys = got.directives.map((d, i) => `${d.line}:${d.kind}:${d.odd}:${got.texts[i]}`);
+  const aLeft = [...aBefore];
+  const aNew = got.directives.filter((d, i) => {
+    const n = d.line !== null && part.repeats.has(d.line) ? aLeft.indexOf(aKeys[i]) : -1;
+    if (n >= 0) aLeft.splice(n, 1);
+    return n < 0;
+  });
+  return { aNew, aKeys };
 }
 
 /**
@@ -302,13 +407,14 @@ function freshResult(r: Row, leads: number): FileResult {
  * The bytes are hashed as they are read and must match the census row: directives saved
  * under a hash must come from the bytes that hash names, or a later rerun reuses them wrongly.
  */
-async function extractOne(clone: string, row: Row, file: string, opts: Opts, lane: "inference" | "claude"): Promise<{ directives: Directive[]; chunks: number }> {
-  const buf = readFileSync(join(clone, file));
-  if (createHash("sha256").update(buf).digest("hex") !== row.sha256) throw new ExtractFailure("changed_since_census");
+async function extractOne(source: Source, row: Row, opts: Opts, lane: "inference" | "claude"): Promise<{ directives: Directive[]; chunks: number }> {
+  const file = source.fnReal(row.file);
+  const buf = source.fnRead(row);
+  if (!buf || createHash("sha256").update(buf).digest("hex") !== row.sha256) throw new ExtractFailure("changed_since_census");
   const sTag = randomBytes(3).toString("hex");
   const parts = chunk(buf.toString("utf8"), CHUNK_CHARS, sTag);
   const directives: Directive[] = [];
-  const seen = new Set<string>();
+  let aBefore: string[] = [];
   for (const part of parts) {
     // A fresh marker per call, and the repo-chosen file name INSIDE the data block,
     // JSON-encoded, so neither the content nor the name can speak outside the data.
@@ -317,70 +423,74 @@ async function extractOne(clone: string, row: Row, file: string, opts: Opts, lan
     const r = await run(extractorArgv(SYSTEM_PROMPT, opts, lane), user, opts.timeoutMs);
     if (r.code !== 0) throw new ExtractFailure("extractor_exit", r.code);
     checkLane(r.err, !!opts.extractor || lane === "claude");
-    // Overlapping parts can report one instruction twice: kept once per line, kind and odd
-    // flag, so an odd directive never folds into an ordinary one on the same line.
-    for (const d of parseReply(r.out, part.offset, part.end).directives) {
-      const k = `${d.line}:${d.kind}:${d.odd}`;
-      if (!seen.has(k)) { seen.add(k); directives.push(d); }
-    }
+    const { aNew, aKeys } = fnNewOnly(parseReply(r.out, part.offset, part.end), part, aBefore);
+    directives.push(...aNew);
+    aBefore = aKeys;
   }
   return { directives, chunks: parts.length };
 }
 
-export async function extractAll(opts: Opts): Promise<{ code: number; tripped: boolean; results: Results }> {
-  // The result file is never written inside the candidate tree: a file planted there could
-  // pass for an earlier run and mark files extracted that no extractor read.
-  if (fnInside(opts.out, fnTreeRoot(opts.clone))) throw Object.assign(new Error(`--out lies inside the candidate tree (${fnTreeRoot(opts.clone)}); write it beside the clone`), { code: 2 });
-  const c = census(opts.clone);
-  const realPath = (sShown: string) => c.path_ids.get(sShown) ?? sShown;
-  const leadsBy = new Map<string, number>();
-  for (const h of c.hits) if (h.lens === "agent_injection") leadsBy.set(h.file, (leadsBy.get(h.file) ?? 0) + 1);
-  const chosen = choose(c.ledger, opts.allProse, new Set(c.binary_findings.map((b) => b.file)));
-  const nBinaryAssets = c.ledger.filter((r) => r.audience === "agent" && fnCleanBinaryAsset(r, new Set(c.binary_findings.map((b) => b.file)))).length;
-  // One lane for the whole run: the key, every call and the label must name the same reader.
-  const lane = extractorLane();
-  const key = runKey(opts, lane);
-  const prior = loadPrior(opts.out, key, opts.clone);
-  const results = fnResults();
-  const fnSilent = (sShown: string, leads: number, nDirectives: number) => nDirectives === 0 && (leads > 0 || fnAgentProse(realPath(sShown)));
-  for (const r of chosen) {
-    const p = prior[r.file];
-    const leads = leadsBy.get(r.file) ?? 0;
-    // Reuse only the extraction; leads come from this census, so a lens change is never stale.
-    results[r.file] = p && p.status === "extracted" && p.sha256 === r.sha256
-      ? { ...p, leads, extractor_silent: fnSilent(r.file, leads, p.directives.length) }
-      : freshResult(r, leads);
-    if (c.coverage.hits_capped.some((x) => x.startsWith(`${r.file} (`))) results[r.file].leads_capped = true;
-  }
-  // A file that failed on an earlier run goes last, so a few hostile files that always fail
-  // cannot trip the breaker before any other file is read, run after run.
-  const bFailedBefore = (r: Row) => prior[r.file]?.status === "unread" && prior[r.file]?.sha256 === r.sha256 && r.status === "scanned";
-  const queue = [...chosen.filter((r) => results[r.file].status === "not_attempted" && !bFailedBefore(r)), ...chosen.filter((r) => results[r.file].status === "not_attempted" && bFailedBefore(r))];
-  fnWritePathIds(dirname(opts.out), new Map(chosen.map((r) => [r.file, realPath(r.file)])));
-  const save = () => fnWritePrivateFile(opts.out, JSON.stringify({
-    tool: "VetRepo/AgentText", clone: opts.clone, written_at: new Date().toISOString(), run_key: key,
-    extractor: fnExtractorLabel(opts, lane),
-    chosen: chosen.length, binary_assets_not_chosen: nBinaryAssets, results,
-  }, null, 2) + "\n");
+/** The files to read, where each one stands, and the ones still to try. */
+type Plan = { nChosen: number; nBinaryAssets: number; results: Results; queue: Row[] };
 
-  let failsInRow = 0, tripped = false, next = 0, done = 0;
+function fnPlan(source: Source, allProse: boolean, prior: Results): Plan {
+  const leadsBy = new Map<string, number>();
+  for (const h of source.hits) if (h.lens === "agent_injection") leadsBy.set(h.file, (leadsBy.get(h.file) ?? 0) + 1);
+  const mBinaryFlagged = new Set(source.binaryFindings.map((b) => b.file));
+  const chosen = choose(source.ledger, allProse, mBinaryFlagged);
+  const results = fnResults();
+  for (const r of chosen) results[r.file] = fnStart(source, r, leadsBy.get(r.file) ?? 0, prior[r.file]);
+  // Fewest failed tries first, counted over every run, so hostile files that always fail
+  // cannot trip the breaker ahead of a file nobody has tried yet, run after run.
+  const fnFailed = (r: Row) => results[r.file].failed_attempts ?? 0;
+  const queue = chosen.filter((r) => results[r.file].status === "not_attempted").sort((a, b) => fnFailed(a) - fnFailed(b));
+  return { nChosen: chosen.length, nBinaryAssets: source.ledger.filter((r) => r.audience === "agent" && fnCleanBinaryAsset(r, mBinaryFlagged)).length, results, queue };
+}
+
+/** Work through the queue, marking each result read or unread. True when the breaker tripped. */
+async function fnWorkQueue(source: Source, { queue, results }: Plan, opts: Opts, lane: "inference" | "claude", save: () => void): Promise<boolean> {
+  let failsInRow = 0, tripped = false, next = 0, done = 0, nRead = 0;
   const worker = async () => {
     while (!tripped && next < queue.length) {
       const row = queue[next++];
       const res = results[row.file];
       try {
-        const got = await extractOne(opts.clone, row, realPath(row.file), opts, lane);
-        Object.assign(res, { status: "extracted", chunks: got.chunks, directives: got.directives, extractor_silent: fnSilent(row.file, res.leads, got.directives.length) });
-        delete res.error; delete res.exit_code;
+        const got = await extractOne(source, row, opts, lane);
+        Object.assign(res, { status: "extracted", chunks: got.chunks, directives: got.directives, extractor_silent: fnSilent(source, row.file, res.leads, got.directives.length) });
+        delete res.error; delete res.exit_code; delete res.failed_attempts;
+        nRead++;
+        fnLogResponse(opts.clone, "AgentText", got, true, { file: row.file });
         failsInRow = 0;
       } catch (e: any) {
-        Object.assign(res, { status: "unread", ...fnFailureRecord(e) });
+        Object.assign(res, { status: "unread", failed_attempts: (res.failed_attempts ?? 0) + 1, ...fnFailureRecord(e) });
+        fnLogError(opts.clone, "AgentText", e, { file: row.file, exit_code: e?.exitCode });
         if (++failsInRow >= BREAKER) tripped = true;
       }
-      if (++done % 10 === 0) { save(); opts.log?.(`  ${done}/${queue.length} read`); }
+      if (++done % 10 === 0) { save(); opts.log?.(`  ${done}/${queue.length} tried: ${nRead} read, ${done - nRead} unread`); }
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, opts.concurrency) }, worker));
+  return tripped;
+}
+
+export async function extractAll(opts: Opts): Promise<{ code: number; tripped: boolean; results: Results }> {
+  const source = fnIsReport(opts.clone) ? fnReportSource(opts.clone) : fnCloneSource(opts.clone);
+  // The result file is never written inside the candidate tree: a file planted there could
+  // pass for an earlier run and mark files extracted that no extractor read. Nor is it written
+  // over the VM report itself, which holds the file ledger.
+  if (fnInside(opts.out, source.sTree) || fnInside(opts.out, opts.clone)) throw Object.assign(new Error(`--out lies inside the candidate tree (${source.sTree}) or over the report; write it beside them`), { code: 2 });
+  // One lane for the whole run: the key, every call and the label must name the same reader.
+  const lane = extractorLane();
+  const key = runKey(opts, lane);
+  const plan = fnPlan(source, opts.allProse, loadPrior(opts.out, key, opts.clone));
+  const { results } = plan;
+  fnWritePathIds(dirname(opts.out), new Map(Object.keys(results).map((s) => [s, source.fnReal(s)])));
+  const save = () => fnWritePrivateFile(opts.out, JSON.stringify({
+    tool: "VetRepo/AgentText", clone: opts.clone, written_at: new Date().toISOString(), run_key: key,
+    extractor: fnExtractorLabel(opts, lane),
+    chosen: plan.nChosen, binary_assets_not_chosen: plan.nBinaryAssets, results,
+  }, null, 2) + "\n");
+  const tripped = await fnWorkQueue(source, plan, opts, lane, save);
   save();
   const unread = Object.values(results).filter((r) => r.status !== "extracted").length;
   if (tripped) opts.log?.(`BREAKER: ${BREAKER} failures in a row; stopped. Rerun with the same --out to resume.`);
@@ -409,15 +519,16 @@ if (import.meta.main) {
   const val = (f: string) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
   const clone = argv.find((a, i) => !a.startsWith("--") && !(i > 0 && VALUED.has(argv[i - 1])));
   if (!clone || !existsSync(clone)) {
-    console.error("usage: bun AgentText.ts <contained-clone-dir> [--out <file>] [--all-prose] [--level low|medium|high] [--concurrency N] [--timeout <ms>] [--extractor <file.ts>]");
+    console.error("usage: bun AgentText.ts <VmBox-report.json | contained-clone-dir> [--out <file>] [--all-prose] [--level low|medium|high] [--concurrency N] [--timeout <ms>] [--extractor <file.ts>]");
     process.exit(2);
   }
-  const out = resolve(val("--out") ?? join(fnTreeRoot(clone), "..", "agent-text.json"));
+  const out = resolve(val("--out") ?? join(fnIsReport(clone) ? dirname(clone) : dirname(fnTreeRoot(clone)), "agent-text.json"));
   try {
-    const { code, results } = await extractAll({
+    const { code, tripped, results } = await extractAll({
       clone: resolve(clone), out, allProse: argv.includes("--all-prose"), extractor: val("--extractor"), level: val("--level") ?? "medium",
       concurrency: Number(val("--concurrency") ?? 4), timeoutMs: Number(val("--timeout") ?? 180_000), log: (s) => console.log(s),
     });
+    fnLogResponse(clone, "AgentText", { code, tripped, out, results }, code === 0);
     const rows = Object.entries(results);
     const read = rows.filter(([, r]) => r.status === "extracted");
     const all = read.flatMap(([f, r]) => r.directives.map((d) => ({ f, ...d })));
@@ -427,8 +538,10 @@ if (import.meta.main) {
     console.log(`AGENT TEXT: ${read.length}/${rows.length} file(s) read by a tool-less extractor · ${all.length} directive(s)`);
     console.log(`  by kind: ${Object.entries(byKind).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k}=${n}`).join(" · ") || "none"}`);
     console.log(`  leads to read first (high-risk kind or odd for the file's purpose): ${flagged.length}; open each file:line`);
-    for (const d of flagged.slice(0, 40)) console.log(`    ${d.kind}${d.odd ? " (odd)" : ""}  ${d.f}:${d.line}`);
+    for (const d of flagged.slice(0, 40)) console.log(`    ${d.kind}${d.odd ? " (odd)" : ""}  ${d.f}${d.line === null ? " (line unknown)" : `:${d.line}`}`);
     if (flagged.length > 40) console.log(`    ...and ${flagged.length - 40} more in ${out}`);
+    const noLine = [...new Set(all.filter((d) => d.line === null).map((d) => d.f))];
+    if (noLine.length) console.log(`  LINE UNKNOWN for ${all.filter((d) => d.line === null).length} directive(s): the extractor cited no line its part of the file holds; read the whole file: ${noLine.join(", ")}`);
     const silent = read.filter(([, r]) => r.extractor_silent).map(([f]) => f);
     if (silent.length) console.log(`  EXTRACTOR SILENT on ${silent.length} file(s): agent prose or census leads, and zero directives; read each by hand: ${silent.join(", ")}`);
     const capped = rows.filter(([, r]) => r.leads_capped).map(([f]) => f);
@@ -439,6 +552,7 @@ if (import.meta.main) {
     if (existsSync(join(dirname(out), "path-ids.json"))) console.log(`  paths shown as path#<id> resolve in ${join(dirname(out), "path-ids.json")} (operator only: it holds the candidate's own names)`);
     process.exit(code);
   } catch (e: any) {
+    fnLogError(clone, "AgentText", e);
     // A census refusal (code 2) is built from paths and counts; any other error prints as its class only.
     console.error(`AGENT TEXT FAILED: ${e?.code === 2 ? e.message : fnFailureRecord(e).error}`);
     process.exit(2);

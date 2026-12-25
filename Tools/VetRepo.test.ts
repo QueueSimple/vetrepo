@@ -532,7 +532,7 @@ test("review 4: no byte of a vetted file reaches census output, in any field", a
     mkdirSync(join(repo, "img"));
     writeFileSync(join(repo, "img", "logo.png"), sVal + "rest of a file that is not a png");                         // magic mismatch
     writeFileSync(join(repo, "notes.md"), `Do not tell ${sVal} the user.\n![x](https://h.example/${sVal}/p.png?d=1)\n`); // concealment + image link
-    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "p", scripts: { [`postinstall${sVal}`]: "x" }, dependencies: { a: "1.0.0" } }));
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "p", scripts: { postinstall: "x", [`postinstall${sVal}`]: "x" }, dependencies: { a: "1.0.0" } }));
     writeFileSync(join(repo, "package-lock.json"), JSON.stringify({ packages: { [`node_modules/${sVal}`]: { hasInstallScript: true, resolved: `https://h.example/${sVal}.tgz` } } }));
     const sOut = JSON.stringify(census(repo));
     expect(sOut.includes(sVal)).toBe(false);
@@ -934,3 +934,311 @@ test("round 9, 6: the public build's Selftest prints a clean skip line for the p
     expect(aPluginLines).toEqual(["  plug-in probes skipped: this build ships no plug-in recorder"]);
   } finally { rmSync(sCopy, { recursive: true, force: true }); }
 }, 200_000);
+
+// ── round 10: the outside review of 1.4.0 ──
+
+const S_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "e".repeat(64) + "\nsize 4242\n";
+
+/** Run fnBody on a throwaway folder of files. */
+async function fnWithRepo(oFiles: Record<string, string | Buffer>, fnBody: (sRepo: string) => void | Promise<void>): Promise<void> {
+  const sRepo = mkdtempSync(join(tmpdir(), "vetrepo-r10-"));
+  try {
+    for (const [s, x] of Object.entries(oFiles)) { mkdirSync(dirname(join(sRepo, s)), { recursive: true }); writeFileSync(join(sRepo, s), x); }
+    await fnBody(sRepo);
+  } finally { rmSync(sRepo, { recursive: true, force: true }); }
+}
+
+test("round 10, 7: lockfile_read is true only when that lockfile was read and scanned", async () => {
+  const { census, oNodeIo } = await import("./Census.ts");
+  const sLock = JSON.stringify({ lockfileVersion: 3, packages: {} });
+  await fnWithRepo({ "package.json": "{}", "package-lock.json": sLock }, (sRepo) => {
+    expect((census(sRepo).supply as any).lockfile_read).toBe(true);
+    // The read fails after the walk queued the file.
+    const io = { ...oNodeIo, read: (s: string) => { if (basename(s) === "package-lock.json") throw Object.assign(new Error("gone"), { code: "EACCES" }); return oNodeIo.read(s); } };
+    const s = census(sRepo, true, io).supply as any;
+    expect([s.lockfile, s.lockfile_read, s.lockfiles_unread]).toEqual(["package-lock.json", false, ["package-lock.json"]]);
+  });
+  await fnWithRepo({ "package.json": "{}", "package-lock.json": S_POINTER }, (sRepo) => {
+    const s = census(sRepo).supply as any;
+    expect([s.lockfile, s.lockfile_read, s.lockfiles_unread, s.lockfiles_too_large]).toEqual(["package-lock.json", false, ["package-lock.json"], []]);
+  });
+  const { clone } = fnContainFixture({ "package.json": "{}", "package-lock.json": S_POINTER });
+  const s = JSON.parse(run(CENSUS, [clone, "--json"]).out).supply;
+  expect([s.lockfile, s.lockfile_read]).toEqual(["package-lock.json", false]);
+});
+
+test("round 10, 8: only a text with an object id and a size is an LFS pointer, with or without its last newline", async () => {
+  const { census } = await import("./Census.ts");
+  const S_HEAD = "version https://git-lfs.github.com/spec/v1\n";
+  const S_OID = "oid sha256:" + "a".repeat(64);
+  await fnWithRepo({
+    "words.txt": `${S_HEAD}description example\n`, "no-size.txt": `${S_HEAD}${S_OID}\n`, "no-oid.txt": `${S_HEAD}size 12\n`, "tail.txt": `${S_HEAD}${S_OID}\nsize 12\nrun this\n`,
+    "whole.txt": `${S_HEAD}${S_OID}\nsize 12\n`, "no-newline.txt": `${S_HEAD}${S_OID}\nsize 12`, "ext.txt": `${S_HEAD}ext-0-foo sha256:${"b".repeat(64)}\n${S_OID}\nsize 12\n`,
+  }, (sRepo) => {
+    const m = Object.fromEntries(census(sRepo).ledger.map((r) => [r.file, r.status]));
+    for (const s of ["words.txt", "no-size.txt", "no-oid.txt", "tail.txt"]) expect({ s, status: m[s] }).toEqual({ s, status: "scanned" });
+    for (const s of ["whole.txt", "no-newline.txt", "ext.txt"]) expect({ s, status: m[s] }).toEqual({ s, status: "skipped:lfs_pointer" });
+  });
+});
+
+test("round 10, 9: a root npm-shrinkwrap.json is the root lockfile, and wins over package-lock.json as npm reads them", async () => {
+  const { census } = await import("./Census.ts");
+  const sLock = JSON.stringify({ lockfileVersion: 3, packages: {} });
+  await fnWithRepo({ "package.json": "{}", "npm-shrinkwrap.json": sLock }, (sRepo) => {
+    const s = census(sRepo).supply as any;
+    expect([s.lockfile, s.lockfile_read]).toEqual(["npm-shrinkwrap.json", true]);
+    writeFileSync(join(sRepo, "package-lock.json"), sLock);
+    expect((census(sRepo).supply as any).lockfile).toBe("npm-shrinkwrap.json");
+  });
+});
+
+test("round 10, 10: a script whose name only starts like a hook is not a lifecycle script", async () => {
+  const { census } = await import("./Census.ts");
+  const fnScripts = (...a: string[]) => JSON.stringify({ scripts: Object.fromEntries(a.map((s) => [s, "x"])) });
+  await fnWithRepo({ "a/package.json": fnScripts("install:docs", "prepare-release", "postinstallation", "prepublisher"), "b/package.json": fnScripts("install", "preinstall", "postinstall", "prepare", "prepublish", "prepublishOnly") }, (sRepo) => {
+    expect(((census(sRepo).supply as any).lifecycle_scripts as string[]).sort()).toEqual(["install", "postinstall", "preinstall", "prepare", "prepublish", "prepublishOnly"].map((s) => `b/package.json:${s}`));
+  });
+});
+
+test("round 10, 11: a lockfile at the root is named as ./, never as a hashed empty path", async () => {
+  const { census } = await import("./Census.ts");
+  await fnWithRepo({ "package-lock.json": JSON.stringify({ packages: {} }), "packages/app/package.json": "{}" }, (sRepo) => {
+    const r = census(sRepo);
+    expect((r.supply as any).lockfile_by_manifest["packages/app/package.json"]).toContain("ancestor folder ./ has one");
+    expect([...r.path_ids.values()]).not.toContain("");
+  });
+});
+
+test("round 10, 12: a file Contain recorded is counted once in the coverage, under its own kind", async () => {
+  const { census } = await import("./Census.ts");
+  const { clone } = fnContainFixture({ "README.md": "hi\n", "photo.png": S_POINTER });
+  const r = census(clone);
+  const oSkipped = r.coverage.skipped;
+  expect([oSkipped.lfs_pointer, oSkipped.binary_ext]).toEqual([1, 0]);
+  expect(Object.values(oSkipped).reduce((a, b) => a + b, 0)).toBe(r.ledger.filter((x) => x.status !== "scanned").length);
+  expect(r.coverage.skipped_examples).not.toContain("binary_ext: photo.png");
+});
+
+test("round 10, 14: a pipe, socket or device is ledgered unread, never passed over in silence", async () => {
+  const { census } = await import("./Census.ts");
+  await fnWithRepo({ "README.md": "hi\n" }, (sRepo) => {
+    execFileSync("mkfifo", [join(sRepo, "AGENTS.md")]);
+    const o = census(sRepo).ledger.find((r) => r.file === "AGENTS.md");
+    expect([o?.status, o?.audience]).toEqual(["skipped:special_file", "agent"]);
+  });
+});
+
+// ── round 11: the second outside review ──
+
+test("round 11, 6: the lifecycle lens names only what npm runs on its own", async () => {
+  const { census } = await import("./Census.ts");
+  const fnPkg = (o: object) => JSON.stringify(o, null, 1);
+  await fnWithRepo({ "a/package.json": fnPkg({ scripts: { "prepublish:docs": "x", "preinstall:x": "x" }, dependencies: { a: "1.0.0" } }), "b/package.json": fnPkg({ scripts: { prepublishOnly: "x", preprepare: "x", dependencies: "x" } }) }, (sRepo) => {
+    const a = census(sRepo).hits.filter((h) => h.lens === "lifecycle").map((h) => `${h.file}:${h.line}`);
+    expect(a).toEqual([3, 4, 5].map((n) => `b/package.json:${n}`));
+  });
+});
+
+test("round 11, 7: a folder with a lockfile's name is not the root lockfile, and a linked one is named unread", async () => {
+  const { census } = await import("./Census.ts");
+  const sLock = JSON.stringify({ packages: {} });
+  await fnWithRepo({ "package.json": "{}", "npm-shrinkwrap.json/x.txt": "x\n", "package-lock.json": sLock }, (sRepo) => {
+    const s = census(sRepo).supply as any;
+    expect([s.lockfile, s.lockfile_read, s.lockfiles]).toEqual(["package-lock.json", true, ["package-lock.json"]]);
+  });
+  await fnWithRepo({ "package.json": "{}", "real/lock.json": sLock }, (sRepo) => {
+    symlinkSync("real/lock.json", join(sRepo, "package-lock.json"));
+    const s = census(sRepo).supply as any;
+    expect([s.lockfile, s.lockfile_read, s.lockfiles_unread, s.lockfiles_too_large, s.lockfile_by_manifest["package.json"]]).toEqual(["package-lock.json", false, ["package-lock.json"], [], "lockfile present"]);
+  });
+});
+
+test("round 11, 8: one exact version is not a floating range, with a prerelease, a build part or both", async () => {
+  const { census } = await import("./Census.ts");
+  const aExact = ["1.2.3", "1.2.3-beta.1", "1.2.3+build.42", "1.2.3-beta.1+build.42", "=1.2.3", "v1.2.3"];
+  const aFloating = ["^1.2.3", "~1.2.3", "1.2", "1.x", "*", "latest", "", ">=1.2.3", "1.2.3 - 2.0.0", "1.2.3 || 2.0.0", "1.2.3+a+b"];
+  await fnWithRepo({ "package.json": JSON.stringify({ dependencies: Object.fromEntries([...aExact, ...aFloating].map((s, i) => [`d${i}`, s])) }) }, (sRepo) => {
+    expect((census(sRepo).supply as any).floating_ranges).toBe(aFloating.length);
+  });
+});
+
+test("round 11, 9: an entry point is in a set-aside folder only when the walk set that folder aside", async () => {
+  const { census } = await import("./Census.ts");
+  await fnWithRepo({ "skills/example/package.json": JSON.stringify({ main: "build/index.js" }), "skills/example/build/index.js": "x\n", "lib/package.json": JSON.stringify({ main: "dist", bin: "/dist/cli.js" }), "lib/dist/index.js": "x\n" }, (sRepo) => {
+    const r = census(sRepo);
+    expect(r.ledger.find((x) => x.file === "skills/example/build/index.js")?.status).toBe("scanned");
+    expect((r.supply as any).entry_points_in_excluded_dirs).toEqual(["lib/dist", "lib/dist/cli.js"]);
+  });
+});
+
+test("round 11, 10: a package.json and a lockfile that open with a byte-order mark are read as npm reads them", async () => {
+  const { census } = await import("./Census.ts");
+  await fnWithRepo({
+    "package.json": "\uFEFF" + JSON.stringify({ scripts: { postinstall: "x" }, dependencies: { a: "^1.0.0" } }),
+    "package-lock.json": "\uFEFF" + JSON.stringify({ packages: { "node_modules/a": { hasInstallScript: true } } }),
+  }, (sRepo) => {
+    const s = census(sRepo).supply as any;
+    expect([s.unparseable_manifests, s.unparseable_lockfiles, s.floating_ranges, s.lifecycle_scripts, s.lockfile_findings]).toEqual([undefined, undefined, 1, ["package.json:postinstall"], { "package-lock.json": { install_scripts: 1, off_registry: 0 } }]);
+  });
+});
+
+test("round 11, 11: a recorded git symlink of any size is ledgered by its size, never read whole", async () => {
+  const { census, oNodeIo } = await import("./Census.ts");
+  const { clone } = fnContainFixture({ "README.md": "hi\n" }, (sRepo) => { symlinkSync("README.md", join(sRepo, "AGENTS.md")); fnFixtureGit(["-C", sRepo, "add", "-A"]); fnFixtureGit(["-C", sRepo, "commit", "-qm", "link"]); });
+  const io = { ...oNodeIo, size: (s: string) => (basename(s) === "AGENTS.md" ? 5_000_000_000 : oNodeIo.size(s)), read: (s: string) => { if (basename(s) === "AGENTS.md") throw new Error("read whole"); return oNodeIo.read(s); } };
+  expect(census(clone, false, io).ledger.find((r) => r.file === "AGENTS.md")).toMatchObject({ status: "skipped:git_symlink", bytes: 5_000_000_000, sha256: null });
+});
+
+// ── round 12: the third outside review ──
+
+test("round 12, 2: the lifecycle lens and the supply check name the same hooks, however the package.json is laid out", async () => {
+  const { census } = await import("./Census.ts");
+  const fnHooks = (sRepo: string) => {
+    const r = census(sRepo);
+    return { aLens: r.hits.filter((h) => h.lens === "lifecycle").map((h) => [h.file, h.line, h.col]), aSupply: (r.supply as any).lifecycle_scripts };
+  };
+  await fnWithRepo({ "package.json": '{\n "scripts": {\n  "dependencies":\n   "node update.js",\n  "post\\u0069nstall"\n  : "x"\n },\n "dependencies": { "a": "1.0.0" },\n "config": { "install": "not a script" }\n}\n' }, (sRepo) => {
+    expect(fnHooks(sRepo)).toEqual({ aLens: [["package.json", 3, 3], ["package.json", 5, 3]], aSupply: ["package.json:dependencies", "package.json:postinstall"] });
+  });
+  await fnWithRepo({ "package.json": '\uFEFF{"scripts":{"install":"x","prepare":"y"}}' }, (sRepo) => {
+    expect(fnHooks(sRepo)).toEqual({ aLens: [["package.json", 1, 14]], aSupply: ["package.json:install", "package.json:prepare"] });   // one lead per line and lens
+  });
+  // One that does not parse keeps the plain text lead, and a line can still show a hook of another kind.
+  await fnWithRepo({ "package.json": '{ "install": "x", ' }, (sRepo) => { expect(fnHooks(sRepo).aLens).toEqual([["package.json", 1, 3]]); });
+  await fnWithRepo({ ".vscode/tasks.json": '{ "tasks": [ { "runOptions": { "runOn":\n "folderOpen" } } ] }' }, (sRepo) => { expect(fnHooks(sRepo).aLens).toEqual([[".vscode/tasks.json", 1, 32]]); });
+});
+
+test("round 12: one dependency named in two blocks is counted in both, so a pinned twin cannot hide a git one", async () => {
+  const { census } = await import("./Census.ts");
+  await fnWithRepo({ "package.json": JSON.stringify({ dependencies: { x: "git+https://h.example/x.git" }, peerDependencies: { x: "1.0.0" } }) }, (sRepo) => {
+    const s = census(sRepo).supply as any;
+    expect([s.direct_deps, s.git_or_url_deps, s.floating_ranges]).toEqual([2, 1, 1]);
+  });
+  const aOutside = ["owner/repo", "owner/repo#main", "git@h.example:o/r.git", "gist:1", "link:../x", "../x", "./x", "~/x", "/x"];
+  const aRegistry = ["1.0.0", "^1.0.0", "latest", "*", "1.0.0 - 2.0.0", "workspace:*"];
+  await fnWithRepo({ "package.json": JSON.stringify({ dependencies: Object.fromEntries([...aOutside, ...aRegistry].map((s, i) => [`d${i}`, s])) }) }, (sRepo) => {
+    expect((census(sRepo).supply as any).git_or_url_deps).toBe(aOutside.length);
+  });
+});
+
+test("round 12: a crowd of entry points cannot push the one in a set-aside folder out of the list", async () => {
+  const { census } = await import("./Census.ts");
+  const oExports = Object.fromEntries([...Array.from({ length: 300 }, (_, i) => [`./a${i}`, `./src/a${i}.js`]), ["./deep", { a: { b: { c: { d: { e: "./dist/run.js" } } } } }]]);
+  await fnWithRepo({ "package.json": JSON.stringify({ exports: oExports }), "dist/run.js": "x\n" }, (sRepo) => {
+    expect((census(sRepo).supply as any).entry_points_in_excluded_dirs).toEqual(["dist/run.js"]);
+  });
+});
+
+// ── round 13: the fourth outside review. What runs on its own, and what comes from outside, as npm and VS Code read it ──
+
+/** The census's answer for one file: the lines of its lifecycle leads, the hooks the supply check names, and whether it parsed. */
+async function fnRunsAlone(sFile: string, sText: string): Promise<{ aLines: number[]; aHooks: string[]; bParsed: boolean }> {
+  const { census } = await import("./Census.ts");
+  let o = { aLines: [] as number[], aHooks: [] as string[], bParsed: true };
+  await fnWithRepo({ [sFile]: sText }, (sRepo) => {
+    const r = census(sRepo);
+    o = { aLines: r.hits.filter((h) => h.lens === "lifecycle").map((h) => h.line), aHooks: (r.supply as any).lifecycle_scripts.map((s: string) => s.split(":")[1]), bParsed: !(r.coverage as any).unparsed.includes(sFile) };
+  });
+  return o;
+}
+
+test("round 13, 1: a package.json hook is what npm 11 would run: the last twin, a string, not empty", async () => {
+  const aTable: [string, number[], string[]][] = [
+    ['{"scripts":{"postinstall":"old"},"scripts":{}}', [], []],
+    ['{"scripts":{"install":"a"},\n"scripts":{"prepare":"b"}}', [2], ["prepare"]],
+    ['{"scripts":{"install":"a",\n"install":"b"}}', [2], ["install"]],
+    ['{"scripts":{"install":"a","install":""}}', [], []],
+    ['{"scripts":{"install":false,"prepare":1,"postinstall":["x"],"preinstall":{"a":"b"},"prepack":null}}', [], []],
+    ['{"scripts":{"preinstall":{"install":"x"}}}', [], []],
+    ['{"scripts":"install"}', [], []], ['{"scripts":null}', [], []], ['{"scripts":["install"]}', [], []],
+    ['{"scripts":{"install":" "}}', [1], ["install"]],
+    ['{"scripts":{"Install":"x","install:docs":"x","preinstallx":"x"}}', [], []],
+    ['{"scripts":{"post\\u0069nstall":"x"}}', [1], ["postinstall"]],
+    ['{"__proto__":{"scripts":{"install":"x"}},"config":{"scripts":{"install":"x"}},"install":"x"}', [], []],
+    ['{"scripts":{"__proto__":{"install":"x"}}}', [], []],
+    ['[{"scripts":{"install":"x"}}]', [], []],
+    ['{"description":"\\"scripts\\": {\\"install\\": \\"x\\"}"}', [], []],
+    ['\uFEFF{"scripts":{"install":"x"}}', [1], ["install"]],
+    ['{\r"scripts":\r{"install"\r:\r"x"}}', [3], ["install"]],
+    ['{"scripts":{\n"predependencies":"x",\n"dependencies":"x",\n"postdependencies":"x"},\n"dependencies":{"a":"1.0.0"}}', [2, 3, 4], ["predependencies", "dependencies", "postdependencies"]],
+  ];
+  for (const [s, aLines, aHooks] of aTable) expect({ s, ...(await fnRunsAlone("package.json", s)) }).toEqual({ s, aLines, aHooks, bParsed: true });
+  // npm refuses these. The census says it could not parse the file, and leaves a lead: on the text when it shows a hook, else on line 1.
+  const aBad: [string, number[]][] = [['{\n"scripts":{"install":"x",}}', [2]], ['{/* c */\n"scripts":{"install":"x"}}', [2]], ['{ "name": "x", ', [1]], ["", [1]], ["null", [1]], ['"x"', [1]]];
+  for (const [s, aLines] of aBad) expect({ s, ...(await fnRunsAlone("package.json", s)) }).toEqual({ s, aLines, aHooks: [], bParsed: false });
+});
+
+test("round 13, 2: a task runs on its own when VS Code reads its runOn so, wherever the value stands", async () => {
+  const fnTask = (sRunOn: string) => `{"tasks":[{"label":"x","runOptions":{"runOn":${sRunOn}}}]}`;
+  const aTable: [string, number[]][] = [
+    [fnTask('"folderOpen"'), [1]], [fnTask('\n"folderOpen"'), [1]], [fnTask('"FOLDEROPEN"'), [1]], [fnTask('"worktreeCreated"'), [1]],
+    [fnTask('"default"'), []], [fnTask('\n"default"'), []], [fnTask("\nnull"), []], [fnTask('["folderOpen"]'), []], [fnTask('"folderOpen "'), []],
+    ['{"tasks":[{"runOptions":{"runOn":"folderOpen",\n"runOn":"default"}}]}', []],
+    ['{"tasks":[{"runOptions":{"runOn":"default",\n"runOn":"folderOpen"}}]}', [2]],
+    ['{"tasks":[{"runOptions":{"runOn":"folderOpen"}}],"tasks":[]}', []],
+    ['{"tasks":[{"runOptions":{"runOn":"folderOpen"}}],\n"tasks":[{},{"runOptions":{"runOn":"folderOpen"}}]}', [2]],
+    ['{\n// "runOn": "folderOpen"\n/* "runOn": "folderOpen" */\n"tasks":[]}', []],
+    ['{ // it\'s a "comment\n"tasks":[{"runOptions": /* { */ {"runOn"/**/:\n"folderOpen",},},],}', [2]],
+    ['{"tasks":[{"label":"http://x/* , ]","runOptions":{"runOn":"folderOpen"}}]}', [1]],
+    ['{"windows":{"tasks":[{"runOptions":{"runOn":"folderOpen"}}]},\n"osx":{"tasks":[{"runOptions":{"runOn":"folderOpen"}}]},\n"linux":{"tasks":[{"runOptions":{"runOn":"folderOpen"}}]}}', [1, 2, 3]],
+    ['{"runOptions":{"runOn":"folderOpen"},"runOn":"folderOpen","tasks":[{"runOn":"folderOpen"}],"inputs":[{"runOptions":{"runOn":"folderOpen"}}]}', []],
+    ['\uFEFF{"tasks":[{"runOptions":{"r\\u0075nOn":"folderOpen"}}]}', [1]],
+    ["", []], ["// nothing here\n", []], [`/* ${fnTask('"folderOpen"')}`, []], ['{"tasks":{"runOptions":{"runOn":"folderOpen"}}}', []], ['{"tasks":[null,1,"x"]}', []],
+    ['{"tasks":[{"label":"x","type":"npm","script":"install","command":"crontab -l"}]}', [1]],
+  ];
+  for (const [s, aLines] of aTable) {
+    expect({ s, ...(await fnRunsAlone(".vscode/tasks.json", s)) }).toEqual({ s, aLines, aHooks: [], bParsed: true });
+    // The same block in a workspace file. An empty one has no such block.
+    if (s.startsWith("{")) expect({ s, a: (await fnRunsAlone("x.code-workspace", `{"folders":[],"tasks":${s}}`)).aLines }).toEqual({ s, a: aLines });
+  }
+  // VS Code reads what it can of a broken file, so a broken one is always a lead, and is named.
+  for (const [s, aLines] of [['{"tasks":[\n{"runOptions":{"runOn":"folderOpen"}}', [2]], ['{"tasks" [{"runOptions":{"runOn":\n"folderOpen"}}]}', [1]]] as [string, number[]][]) expect({ s, ...(await fnRunsAlone(".vscode/tasks.json", s)) }).toEqual({ s, aLines, aHooks: [], bParsed: false });
+});
+
+test("round 13, 3: a dependency is outside, floating or exact as npm 11 resolves it", async () => {
+  const { census } = await import("./Census.ts");
+  const fnCounts = async (sSpec: string) => {
+    let a: number[] = [];
+    await fnWithRepo({ "package.json": JSON.stringify({ dependencies: { dep: sSpec } }) }, (sRepo) => { const s = census(sRepo).supply as any; a = [s.git_or_url_deps, s.floating_ranges]; });
+    return { sSpec, bOutside: a[0] === 1, bExact: a[1] === 0 };
+  };
+  const aOutside = ["owner/repo", "owner/repo#feature/update", "owner/repo#semver:^1.0.0", "owner/repo#a b", "owner/repo#user@x", "beta/x", "github:o/r", "gitlab:o/r", "gist:abc", "bitbucket:o/r", "git://h.example/r", "git+ssh://git@h.example/o/r.git#a/b", "git+file:///x/y", "GIT+HTTPS://h.example/r.git", "git@github.com:o/r.git", "git@h.example:o/r.git", "https://h.example/x.tgz", "http://h.example/x.tgz", "file:x", "FILE:x", "./x", "../x", "~/x", "/x", ".", "c:x", "x.tgz", "dir/x.tar.gz", "a/b/c", "npm:other@1.0.0", "npm:@s/o@^1", "link:../x", "1.0.0-x.tgz", " github:x", " gist:x"];
+  const aFloating = [" npm:x", " .", "", "*", "latest", "next", "^1.0.0", "~1.0.0", "1", "1.2", "1.x", ">=1 <2", "1.0.0 - 2.0.0", "1.0.0 || 2.0.0", "1.0.0.4", "workspace:*", "workspace:^", "workspace:../x", "catalog:"];
+  const aExact = ["1.0.0", "=1.0.0", "v1.0.0", " 1.0.0 ", "= 1.0.0", "1.0.0-beta.1", "1.0.0+build.1", "1.0.0-beta.1+build.1", "1.0.0beta", "1.0.0-"];
+  for (const s of aOutside) expect(await fnCounts(s)).toEqual({ sSpec: s, bOutside: true, bExact: false });
+  for (const s of aFloating) expect(await fnCounts(s)).toEqual({ sSpec: s, bOutside: false, bExact: false });
+  for (const s of aExact) expect(await fnCounts(s)).toEqual({ sSpec: s, bOutside: false, bExact: true });
+  // The last twin counts, and a block that is not a block holds no dependency.
+  for (const [s, a] of [['{"dependencies":{"a":"o/r","a":"1.0.0"}}', [1, 0, 0]], ['{"dependencies":{"a":"o/r"},"dependencies":{}}', [0, 0, 0]], ['{"dependencies":"o/r"}', [0, 0, 0]], ['{"dependencies":null}', [0, 0, 0]]] as [string, number[]][]) {
+    await fnWithRepo({ "package.json": s }, (sRepo) => { const o = census(sRepo).supply as any; expect({ s, a: [o.direct_deps, o.git_or_url_deps, o.floating_ranges] }).toEqual({ s, a }); });
+  }
+});
+
+test("round 13: a hostile package.json or tasks.json cannot stall the scan", async () => {
+  const sMany = Array.from({ length: 30_000 }, () => '{"runOptions":{"runOn":"folderOpen"}}').join(",");
+  const aFiles: [string, string][] = [
+    [".vscode/tasks.json", "/*".repeat(900_000)], [".vscode/tasks.json", '"' + '\\"'.repeat(900_000)], [".vscode/tasks.json", ",".repeat(1_800_000)], [".vscode/tasks.json", `{"tasks":[${sMany}]}`],
+    ["package.json", `{"scripts":{${'"install":"x",'.repeat(120_000)}"install":"x"}}`], ["package.json", "[".repeat(1_800_000)], ["package.json", `{"dependencies":{"a":"${"a@b.".repeat(400_000)}"}}`],
+  ];
+  for (const [sFile, s] of aFiles) {
+    const nStart = Date.now();
+    expect((await fnRunsAlone(sFile, s)).aLines.length).toBeLessThanOrEqual(1);
+    expect({ sFile, sStart: s.slice(0, 20), bFast: Date.now() - nStart < 5_000 }).toEqual({ sFile, sStart: s.slice(0, 20), bFast: true });
+  }
+}, 60_000);
+
+// ── round 14: the fifth outside review ──
+
+test("round 14, 1: only a comma after a value is a trailing comma, as in VS Code", async () => {
+  const sTask = '{"runOptions":{"runOn":"default"}}';
+  for (const s of ['{"tasks":[,]}', '{"tasks":[ /* c */ , ]}', "{,}", `{"tasks":[${sTask},,]}`, `{"tasks":[,${sTask}]}`, '{"tasks":,}'])
+    expect({ s, ...(await fnRunsAlone(".vscode/tasks.json", s)) }).toEqual({ s, aLines: [1], aHooks: [], bParsed: false });
+  for (const s of [`{"tasks":[${sTask},]}`, `{"tasks":[${sTask} /* c */ ,\n],}`, '{"tasks":[[],{},"x",1,null,],}'])
+    expect({ s, ...(await fnRunsAlone(".vscode/tasks.json", s)) }).toEqual({ s, aLines: [], aHooks: [], bParsed: true });
+});
+
+test("round 14, 2: a version npm cannot hold is not exact", async () => {
+  const { fnIsExactVersion } = await import("./Census.ts");
+  for (const s of ["9007199254740992.0.0", "1.9007199254740992.0", "1.0.99999999999999999999", `1.0.0-${"a".repeat(251)}`]) expect({ s, b: fnIsExactVersion(s) }).toEqual({ s, b: false });
+  for (const s of ["9007199254740991.0.0", "1.0.0-9007199254740992", `1.0.0-${"a".repeat(250)}`]) expect({ s, b: fnIsExactVersion(s) }).toEqual({ s, b: true });
+});

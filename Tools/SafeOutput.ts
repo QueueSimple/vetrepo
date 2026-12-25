@@ -74,7 +74,7 @@ export function fnShownSource(sSource: unknown): string {
  * 0600 with O_EXCL, then replace the target by rename: an existing 0644 file, or a
  * symlink planted at the path, never decides who can read the result.
  */
-export function fnWritePrivateFile(sPath: string, sData: string): void {
+export function fnWritePrivateFile(sPath: string, sData: string | Uint8Array): void {
   const sTmp = join(dirname(sPath), `.${basename(sPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   writeFileSync(sTmp, sData, { mode: 0o600, flag: "wx" });
   try {

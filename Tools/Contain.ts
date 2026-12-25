@@ -18,6 +18,8 @@ import { getPaiDir } from "./Paths.ts";
 import { createHash } from "node:crypto";
 import { fnSourceProblem, fnWritePrivateFile, fnShownPath, fnWritePathIds } from "./SafeOutput.ts";
 import { RX_LFS_POINTER, N_LFS_POINTER_MAX } from "./Census.ts";
+import { fnLogError, fnLogResponse } from "./RunLog.ts";
+import { fnIsRefused, fnReportProblem, type iVmReport } from "./VmReport.ts";
 
 /**
  * A git command against the candidate failed. The message is a fixed class and git's exit
@@ -148,7 +150,7 @@ function treeStats(dir: string): { files: number; bytes: number } {
 
 /** Host, history depth and authorship as git records them. Read-only git queries; never fails the vet. */
 export function readProvenance(cloneDir: string, src: string, isLocal: boolean, env: NodeJS.ProcessEnv): Record<string, unknown> {
-  const q = (...a: string[]) => { try { return execFileSync(GIT, ["-C", cloneDir, ...a], { encoding: "utf8", env, stdio: "pipe" }).trim(); } catch { return ""; } };
+  const q = (...a: string[]) => { try { return execFileSync(GIT, ["-C", cloneDir, ...a], { encoding: "utf8", env, stdio: "pipe" }).trim(); } catch (e) { fnLogError(cloneDir, "Contain", e); return ""; } };
   let host = "local";
   if (!isLocal) {
     // Host only: the userinfo part of a URL can hold a token, and the path can hold one too.
@@ -207,6 +209,9 @@ export function fnResolveCommit(sCloneDir: string, sRef: string | undefined, env
     : `--ref "${sRef}" names no branch, tag or commit in the source; refusing rather than checking out a path or another commit`);
 }
 
+/** The run folder the current contain() made, so the CLI can log a failure there. Null until one exists. */
+let sRunNow: string | null = null;
+
 export function contain(target: string, ref?: string): { dir: string; sha: string; manifest: string } {
   const isLocal = existsSync(target);
   // Refused before anything runs: the URL would otherwise sit in git's argv, readable by
@@ -226,6 +231,7 @@ export function contain(target: string, ref?: string): { dir: string; sha: strin
   }
   const cloneDir = join(runDir, "clone");
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  sRunNow = runDir;
 
   const src = isLocal ? realpathSync(target) : target;
 
@@ -302,6 +308,21 @@ export function contain(target: string, ref?: string): { dir: string; sha: strin
   return { dir: cloneDir, sha, manifest };
 }
 
+/** Why this download may not happen on the real machine, or null when it may. Inside the VM and for a local folder there is no limit. */
+export function fnHostDownloadProblem(sTarget: string, sRef: string | undefined, sReport: string | undefined, bAfterVm: boolean): string | null {
+  if (process.env.VETREPO_IN_VM === "1" && process.env.PAI_DIR === "/work") return null;
+  // A bad source or a missing folder keeps contain()'s own refusal; only a real remote is held here.
+  if (existsSync(sTarget) || fnSourceProblem(sTarget) || !/^(?:[a-z][a-z0-9+.-]*:\/\/|[^/\s]+:)/i.test(sTarget)) return null;
+  if (!bAfterVm || !sReport) return "an outside repo is downloaded only inside the VM: run VmBox.ts <url> first. To install the version it passed: --ref <full commit> --after-vm <report.json>";
+  let oReport: (iVmReport & { sTarget?: string; bRefused?: boolean }) | null;
+  try { oReport = JSON.parse(readFileSync(sReport, "utf8")); } catch { return "the VM report could not be read"; }
+  if (!oReport || fnReportProblem(oReport)) return "the VM report is not one VmBox wrote whole";
+  if (oReport.bRefused !== false || fnIsRefused(oReport)) return "the VM report refused this repo";
+  if (oReport.sTarget !== sTarget) return "the VM report is about a different repo";
+  if (!sRef || oReport.sCommit !== sRef) return "--ref must be the full commit in the VM report";
+  return null;
+}
+
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const target = argv.find((a) => !a.startsWith("--"));
@@ -318,12 +339,16 @@ if (import.meta.main) {
     console.error("usage: bun Contain.ts <repo-url|local-path> [--ref <branch|tag|sha>]");
     process.exit(2);
   }
+  // A remote repo is downloaded only inside VmBox. It reaches this machine only as the exact commit a VM report passed.
+  const sBlocked = fnHostDownloadProblem(target, ref, argv[argv.indexOf("--after-vm") + 1], argv.includes("--after-vm"));
+  if (sBlocked) { console.error(`CONTAIN FAILED: ${sBlocked}`); process.exit(2); }
   try {
     const { dir, sha, manifest } = contain(target, ref);
     console.log(`CONTAINED ok: ${dir}`);
     console.log(`  commit: ${sha}`);
     console.log(`  manifest: ${manifest}`);
     const m = JSON.parse(readFileSync(manifest, "utf8"));
+    fnLogResponse(dir, "Contain", { dir, sha, manifest, contain: m });
     const p = m.provenance;
     console.log(`  provenance (claimed by the commits, forgeable): ${p.source_host} · ${p.commit_count} commit(s)${p.shallow ? " (shallow)" : ""} · ${p.author_count} author(s) · ${p.first_commit_at ?? "?"} to ${p.last_commit_at ?? "?"}`);
     const c = m.tree_special_counts;
@@ -332,6 +357,7 @@ if (import.meta.main) {
     console.log(`  applied: hooks/lfs-filters/symlinks off, in-tree .gitattributes ignored, GIT_CONFIG* scrubbed, +x stripped`);
     console.log(`  NOT a sandbox: this tool ran none of it — but READ it, never run it.`);
   } catch (e: any) {
+    fnLogError(sRunNow, "Contain", e);
     // Our own refusals (code 2) are fixed text plus what the operator typed. A git failure is
     // its class and exit code, with git's message in an owner-only log; any other error is its
     // class only, because an fs error message quotes the path, and a path is the candidate's.

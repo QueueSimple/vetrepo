@@ -13,6 +13,7 @@ import { existsSync, readdirSync, statSync, lstatSync, readFileSync, type Dirent
 import { join, relative, extname, basename, dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { fnWritePrivateFile, fnShownPath, fnWritePathIds } from "./SafeOutput.ts";
+import { fnLogError, fnLogResponse } from "./RunLog.ts";
 
 /**
  * A lead is a position, never text: lens name, file, line, and the column and length of
@@ -188,13 +189,98 @@ export function checkBinary(rel: string, buf: Buffer, shown = rel): BinaryFindin
 export type LedgerRow = { file: string; bytes: number | null; sha256: string | null; audience: Audience | null; carries_agent_text: boolean; status: string };
 function sha256Of(buf: Buffer): string { return createHash("sha256").update(buf).digest("hex"); }
 
+/** The script names npm runs on its own. An exact match: install:docs is a script a person runs. */
+const LIFECYCLE_SCRIPTS = new Set(["preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare", "prepublish", "prepublishOnly", "prepack", "postpack", "predependencies", "dependencies", "postdependencies"]);
+/** The same names as a line of text shows them, for a file no parser here owns or could read. "dependencies" is a script only when its value is a string: an object is the package list. */
+const S_SCRIPT_LINE = `"(?:${[...LIFECYCLE_SCRIPTS].filter((s) => s !== "dependencies").join("|")})"\\s*:|"dependencies"\\s*:\\s*"`;
+
+/** What else runs without being asked, as text shows it in any file. */
+const S_RUNS_ALONE = "setup\\.py|\\bsystemd\\b|LaunchAgents|crontab|autostart|\\bdaemon\\b";
+const RX_RUNS_ALONE = new RegExp(S_RUNS_ALONE, "i");
+
+/** JSON as npm reads it, where the file must hold an object: a byte-order mark at the start is not part of it. */
+function fnParseJson(sText: string): any {
+  const o = JSON.parse(sText.replace(/^\uFEFF/, ""));
+  if (typeof o !== "object" || o === null) throw new SyntaxError("the file holds no object");
+  return o;
+}
+
+/** Comments, and a comma between a value and a closing bracket, made blank: VS Code allows them in its files. Everything else keeps its place. */
+function fnPlainJson(sText: string): string {
+  const sNoComments = sText.replace(/"(?:[^"\\\r\n]|\\.)*"?|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g, (s) => (s[0] === '"' ? s : s.replace(/[^\r\n]/g, " ")));
+  return sNoComments.replace(/"(?:[^"\\\r\n]|\\.)*"?|(?<![[{,:]\s*),(?=\s*[}\]])/g, (s) => (s === "," ? " " : s));
+}
+
+/** The hooks npm would run from a parsed package.json: a string that is not empty, under the exact name. */
+function fnHookPaths(oPkg: any): string[][] {
+  const o = oPkg.scripts ?? {};
+  return Object.keys(o).filter((s) => LIFECYCLE_SCRIPTS.has(s) && typeof o[s] === "string" && o[s] !== "").map((s) => ["scripts", s]);
+}
+
+/** The runOn values VS Code starts a task on without being asked. It ignores their case. */
+const SET_RUN_ON = new Set(["folderopen", "worktreecreated"]);
+/** The tasks VS Code would start on its own, from the parsed tasks block at aBase: its own list, and the one it keeps per system. */
+function fnTaskPaths(oBlock: any, aBase: string[]): string[][] {
+  return [[], ["windows"], ["osx"], ["linux"]].flatMap((aSystem) => {
+    const aTasks = (aSystem.length ? oBlock?.[aSystem[0]] : oBlock)?.tasks;
+    return (Array.isArray(aTasks) ? aTasks : []).flatMap((o: any, i: number) => {
+      const sRunOn = o?.runOptions?.runOn;
+      return typeof sRunOn === "string" && SET_RUN_ON.has(sRunOn.toLowerCase()) ? [[...aBase, ...aSystem, "tasks", String(i), "runOptions", "runOn"]] : [];
+    });
+  });
+}
+
+type Place = { line: number; col: number; len: number };
+
+/** Where the keys at these paths stand, one per line. sJson is sText with the same places. Of two equal keys the last one counts, as it does for the parser. */
+function fnPlaces(sText: string, sJson: string, aPaths: string[][]): Place[] {
+  const setWant = new Set(aPaths.map((a) => JSON.stringify(a)));
+  const mAt = new Map<string, { at: number; len: number }>();
+  const aStack: { key: string; list: boolean }[] = [];
+  for (const m of sJson.matchAll(/"(?:[^"\\]|\\.)*"(?=\s*(:?))|[{}[\],]/g)) {
+    const oTop = aStack.at(-1);
+    if (m[0] === "{" || m[0] === "[") aStack.push({ key: "0", list: m[0] === "[" });
+    else if (m[0] === "}" || m[0] === "]") aStack.pop();
+    else if (m[0] === "," && oTop?.list) oTop.key = String(Number(oTop.key) + 1);
+    else if (m[1] && oTop) {
+      oTop.key = JSON.parse(m[0]);
+      const sPath = aStack.length <= 7 ? JSON.stringify(aStack.map((o) => o.key)) : "";
+      if (setWant.has(sPath)) mAt.set(sPath, { at: m.index, len: [...m[0]].length });
+    }
+  }
+  const aOut: Place[] = [];
+  let nLine = 1, nLineAt = 0, nFrom = 0;
+  for (const { at, len } of [...mAt.values()].sort((a, b) => a.at - b.at)) {
+    const aBreaks = [...sText.slice(nFrom, at).matchAll(/\r\n|\r|\n/g)];
+    if (aBreaks.length) { nLine += aBreaks.length; nLineAt = nFrom + aBreaks.at(-1)!.index + aBreaks.at(-1)![0].length; }
+    if (aBreaks.length || !aOut.length) aOut.push({ line: nLine, col: [...sText.slice(nLineAt, at)].length + 1, len });
+    nFrom = at;
+  }
+  return aOut;
+}
+
+/**
+ * What a package.json or a VS Code task file runs on its own, from its parsed value. Undefined for
+ * any other file. Null when the file does not parse: then nobody knows, and the text is all there is.
+ */
+function fnRunsAlone(rel: string, sText: string): Place[] | null | undefined {
+  const bPackage = basename(rel) === "package.json";
+  const bWorkspace = /\.code-workspace$/i.test(rel);
+  if (!bPackage && !bWorkspace && !/(?:^|[\\/])\.vscode[\\/]tasks\.json$/i.test(rel)) return undefined;
+  try {
+    const sJson = (bPackage ? sText : fnPlainJson(sText)).replace(/^\uFEFF/, " ");
+    const o = fnParseJson(bPackage ? sJson : sJson.trim() || "{}");
+    return fnPlaces(sText, sJson, bPackage ? fnHookPaths(o) : bWorkspace ? fnTaskPaths(o.tasks, ["tasks"]) : fnTaskPaths(o, []));
+  } catch { return null; }
+}
+
 /**
  * Lens set. Ordered by how badly each burned a real review: what runs without
  * being asked, what touches secrets, what leaves the box, what executes
  * unverified bytes, what fails silently, what it leaves behind on the way out.
  */
 const LENSES: { name: string; label: string; re: RegExp }[] = [
-  { name: "lifecycle", label: "runs at install/startup without being asked", re: /"(?:pre|post)?install"\s*:|"prepare"\s*:|"prepublish[^"\n]{0,40}"\s*:|"(?:prepack|postpack|dependencies)"\s*:|"runOn"\s*:\s*"folderOpen"|setup\.py|\bsystemd\b|LaunchAgents|crontab|autostart|\bdaemon\b/i },
+  { name: "lifecycle", label: "runs at install/startup without being asked", re: new RegExp(`${S_SCRIPT_LINE}|"runOn"\\s*:\\s*"(?:folderOpen|worktreeCreated)"|${S_RUNS_ALONE}`, "i") },
   { name: "default_on", label: "enabled by default / polls on a timer", re: /\b(?:enabled|autoStart|auto_update|telemetry|analytics)\s*[:=]\s*(?:true|1|True)\b|setInterval\s*\(|\bpoll(?:ing)?Interval\b|\bevery\s+\d+\s*(?:s|sec|m|min)\b/i },
   { name: "credentials", label: "touches credentials, keys, or env secrets", re: /\.credentials|\.ssh\b|id_rsa|\.netrc|\.aws\b|keychain|\bAPI_?KEY\b|\bSECRET\b|\bTOKEN\b|process\.env\b|\.env\b|password/i },
   { name: "egress", label: "leaves the machine", re: /\bfetch\s*\(|axios|https?\.request|\bcurl\b|\bwget\b|WebSocket|XMLHttpRequest|urllib|requests\.(?:get|post)|\bupload\b|telemetry/i },
@@ -222,7 +308,7 @@ type Walk = { files: string[]; unreadable: string[]; skipped: Record<string, num
 function walk(root: string, io: CensusIo): Walk {
   const files: string[] = [];
   const unreadable: string[] = [];
-  const skipped: Record<string, number> = { excluded_dir: 0, binary_ext: 0, too_large: 0, symlink: 0 };
+  const skipped: Record<string, number> = { excluded_dir: 0, binary_ext: 0, too_large: 0, symlink: 0, special_file: 0 };
   const skippedPaths: string[] = [];
   const skippedAll: { kind: string; path: string }[] = [];
   const note = (kind: string, p: string) => {
@@ -232,7 +318,7 @@ function walk(root: string, io: CensusIo): Walk {
   };
   const queue = (p: string) => {
     try { if (io.size(p) > MAX_BYTES) { note("too_large", p); return; } }
-    catch (err: any) { unreadable.push(`${sp(relative(root, p))} (${err?.code ?? "unreadable"})`); return; }
+    catch (err: any) { fnLogError(root, "Census", err); unreadable.push(`${sp(relative(root, p))} (${err?.code ?? "unreadable"})`); return; }
     files.push(p);
   };
   // bExcluded: inside vendor/, build/, node_modules/ and the like. Their bulk is set aside
@@ -242,7 +328,7 @@ function walk(root: string, io: CensusIo): Walk {
   const rec = (d: string, bExcluded: boolean) => {
     let ents;
     try { ents = io.readdir(d); }
-    catch (e: any) { unreadable.push(`${sp(relative(root, d) || ".")} (${e?.code ?? "unreadable"})`); return; }
+    catch (e: any) { fnLogError(root, "Census", e); unreadable.push(`${sp(relative(root, d) || ".")} (${e?.code ?? "unreadable"})`); return; }
     for (const e of ents) {
       const p = join(d, e.name);
       if (e.isSymbolicLink()) { if (!bExcluded || fnAgentNamed(relative(root, p))) note("symlink", p); continue; }
@@ -255,7 +341,8 @@ function walk(root: string, io: CensusIo): Walk {
         rec(p, bExcluded || bSkip);
         continue;
       }
-      if (!e.isFile()) continue;
+      // A pipe, socket or device: named unread, and never opened (a read of a pipe would hang).
+      if (!e.isFile()) { if (!bExcluded || fnAgentNamed(relative(root, p))) note("special_file", p); continue; }
       if (bExcluded) { if (fnAgentNamed(relative(root, p))) queue(p); continue; }
       if (BINARY_EXT.has(extname(e.name).toLowerCase())) { note("binary_ext", p); continue; }
       queue(p);
@@ -265,7 +352,7 @@ function walk(root: string, io: CensusIo): Walk {
   return { files, unreadable, skipped, skippedPaths, skippedAll };
 }
 
-type Scan = { hits: Hit[]; textScanned: string[]; ledger: LedgerRow[]; binaryFindings: BinaryFinding[]; unreadable: string[]; skipped: Record<string, number>; skippedPaths: string[]; hitsCapped: string[]; io: CensusIo };
+type Scan = { hits: Hit[]; textScanned: string[]; ledger: LedgerRow[]; binaryFindings: BinaryFinding[]; unparsed: string[]; unreadable: string[]; skipped: Record<string, number>; skippedPaths: string[]; hitsCapped: string[]; io: CensusIo };
 
 function partialError(unreadable: string[]): Error {
   return Object.assign(new Error(
@@ -292,8 +379,8 @@ function ledgerSkipped(root: string, skippedAll: Walk["skippedAll"], s: Scan): v
     // A skipped file keeps the audience its path gives it: an AGENTS.md symlink or a binary
     // in a skills folder is still something an agent would load, so AgentText names it unread.
     const who = audienceOf(rel, "");
-    if (x.kind === "symlink") {
-      s.ledger.push({ file: sh, bytes: null, sha256: null, ...who, status: "skipped:symlink" });
+    if (x.kind === "symlink" || x.kind === "special_file") {
+      s.ledger.push({ file: sh, bytes: null, sha256: null, ...who, status: `skipped:${x.kind}` });
       continue;
     }
     try {
@@ -303,14 +390,15 @@ function ledgerSkipped(root: string, skippedAll: Walk["skippedAll"], s: Scan): v
       if (x.kind === "binary_ext") s.binaryFindings.push(...checkBinary(rel, buf, sh));
       s.ledger.push({ file: sh, bytes: size, sha256: sha256Of(buf), ...who, status: `skipped:${x.kind}` });
     } catch (e: any) {
+      fnLogError(root, "Census", e, { file: sh });
       s.unreadable.push(`${sh} (${e?.code ?? "unreadable"})`);
       s.ledger.push({ file: sh, bytes: null, sha256: null, ...audienceOf(rel, ""), status: "unreadable" });
     }
   }
 }
 
-/** Every lens over one file's lines, plus the hidden-comment lead in prose. */
-function lensHits(rel: string, content: string, shown = rel): Hit[] {
+/** Every lens over one file's lines, plus the hidden-comment lead in prose. aOwn is fnRunsAlone's answer for the file. */
+function lensHits(rel: string, content: string, shown: string, aOwn: Place[] | null | undefined): Hit[] {
   const out: Hit[] = [];
   const ext = extname(rel).toLowerCase();
   // A byte-order mark opens many honest files; it is not a hidden character. It is left out
@@ -325,8 +413,13 @@ function lensHits(rel: string, content: string, shown = rel): Hit[] {
   for (const lens of LENSES) {
     const only = LENS_ONLY_EXT[lens.name];
     if (only && !only.has(ext)) continue;
-    for (let i = 0; i < lines.length; i++) if (lens.re.test(lines[i])) add(lens.name, i, lens.re);
+    const re = aOwn && lens.name === "lifecycle" ? RX_RUNS_ALONE : lens.re;
+    for (let i = 0; i < lines.length; i++) if (re.test(lines[i])) add(lens.name, i, re);
   }
+  // One lead per line and lens, here too. A file that did not parse always leaves one: on its text above, or else on line 1.
+  const setLines = new Set(out.filter((h) => h.lens === "lifecycle").map((h) => h.line));
+  const aMore = aOwn === null && !setLines.size ? [{ line: 1, col: 1, len: 0 }] : aOwn ?? [];
+  for (const o of aMore) if (!setLines.has(o.line)) out.push({ lens: "lifecycle", file: shown, ...o });
   // Extensionless agent files (.cursorrules, .clinerules, .goosehints) are prose too.
   if (PROSE_SCAN_EXT.has(ext) || AGENT_FILES.has(basename(rel).toLowerCase())) {
     const rxHidden = HIDDEN_COMMENT_BY_EXT[ext] ?? HIDDEN_COMMENT;
@@ -339,6 +432,7 @@ function scanFile(root: string, f: string, s: Scan): void {
   let raw: Buffer;
   try { raw = s.io.read(f); }
   catch (e: any) {
+    fnLogError(root, "Census", e, { file: sp(relative(root, f)) });
     s.unreadable.push(`${sp(relative(root, f))} (${e?.code ?? "unreadable"})`);
     s.ledger.push({ file: sp(relative(root, f)), bytes: null, sha256: null, ...audienceOf(relative(root, f), ""), status: "unreadable" });
     return;
@@ -347,7 +441,7 @@ function scanFile(root: string, f: string, s: Scan): void {
   const rel = relative(root, f);
   const sh = sp(rel);
   // An LFS pointer is three lines that stand in for a file nobody fetched: unread, never scanned.
-  if (raw.length <= N_LFS_POINTER_MAX && RX_LFS_POINTER.test(content)) {
+  if (fnIsLfsPointer(raw)) {
     s.skipped.lfs_pointer = (s.skipped.lfs_pointer ?? 0) + 1;
     s.ledger.push({ file: sh, bytes: raw.length, sha256: sha256Of(raw), ...audienceOf(rel, ""), status: "skipped:lfs_pointer" });
     return;
@@ -368,7 +462,9 @@ function scanFile(root: string, f: string, s: Scan): void {
   // become one call with that many arguments, and a flood in one lens ("TOKEN", "daemon")
   // must not crowd out another lens's leads (agent_injection) in the same file.
   const mByLens = new Map<string, number>();
-  for (const h of lensHits(rel, content, sh)) {
+  const aOwn = fnRunsAlone(rel, content);
+  if (aOwn === null) s.unparsed.push(sh);
+  for (const h of lensHits(rel, content, sh, aOwn)) {
     const n = (mByLens.get(h.lens) ?? 0) + 1;
     mByLens.set(h.lens, n);
     if (n <= MAX_HITS_PER_FILE) s.hits.push(h);
@@ -376,27 +472,30 @@ function scanFile(root: string, f: string, s: Scan): void {
   for (const [sLens, n] of mByLens) if (n > MAX_HITS_PER_FILE) s.hitsCapped.push(`${sh} (${sLens}: ${n} leads, first ${MAX_HITS_PER_FILE} kept)`);
 }
 
-const ROOT_LOCKS = ["package-lock.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock", "Gemfile.lock", "go.sum"];
-const LOCK_NAMES = new Set([...ROOT_LOCKS, "npm-shrinkwrap.json"]);
+/** In the order looked for at the root: npm reads npm-shrinkwrap.json before package-lock.json. */
+const ROOT_LOCKS = ["npm-shrinkwrap.json", "package-lock.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock", "Gemfile.lock", "go.sum"];
+const LOCK_NAMES = new Set(ROOT_LOCKS);
 
 /**
  * Lockfiles live beside each manifest in a monorepo. A root-only look reported "no
  * lockfile" on a tree whose four subpackages were each locked (2026-12-14). npm locks
  * also say which packages run install scripts and where each tarball came from.
  */
-function lockPosture(root: string, lockPaths: string[], mReadable: Set<string>, supply: Record<string, unknown>, io: CensusIo): void {
+function lockPosture(root: string, lockPaths: string[], setTooLarge: Set<string>, setScanned: Set<string>, supply: Record<string, unknown>, io: CensusIo): void {
   supply.lockfiles = lockPaths.map((p) => sp(relative(root, p))).sort();
   // Counts per lockfile, never a package name or URL: both are the lockfile's own text. Read it there.
   // install_scripts is null for a lockfile v1: it has no hasInstallScript field, so 0 would be a guess.
   const oFindings: Record<string, { install_scripts: number | null; off_registry: number }> = Object.create(null);
   let unparsed = 0;
   const aNpmLocks = lockPaths.filter((p) => basename(p) === "package-lock.json" || basename(p) === "npm-shrinkwrap.json");
-  // Only a lockfile the walk queued (within MAX_BYTES) is parsed. One the census set aside
-  // as too large is named, never read whole: a huge lockfile must not exhaust memory here.
-  supply.lockfiles_too_large = aNpmLocks.filter((p) => !mReadable.has(p)).map((p) => sp(relative(root, p))).sort();
-  for (const lp of aNpmLocks.filter((p) => mReadable.has(p))) {
+  // Only a lockfile the census scanned is parsed. One the walk set aside as too large is
+  // named, never read whole: a huge lockfile must not exhaust memory here. One it queued and
+  // could not scan (a link, an LFS pointer, binary bytes, a failed read) is named too.
+  supply.lockfiles_too_large = aNpmLocks.filter((p) => setTooLarge.has(p)).map((p) => sp(relative(root, p))).sort();
+  supply.lockfiles_unread = lockPaths.filter((p) => !setTooLarge.has(p) && !setScanned.has(p)).map((p) => sp(relative(root, p))).sort();
+  for (const lp of aNpmLocks.filter((p) => setScanned.has(p))) {
     try {
-      const lock = JSON.parse(io.read(lp).toString("utf8"));
+      const lock = fnParseJson(io.read(lp).toString("utf8"));
       const flat: [string, any][] = [];
       const v1 = (deps: Record<string, any> | undefined) => { for (const [n, m] of Object.entries(deps ?? {})) { flat.push([n, m]); v1(m?.dependencies); } };
       v1(lock.packages ? undefined : lock.dependencies);
@@ -409,7 +508,7 @@ function lockPosture(root: string, lockPaths: string[], mReadable: Set<string>, 
       }
       const oCount = { install_scripts: lock.packages ? nInstall : null, off_registry: nOff };
       oFindings[sp(relative(root, lp))] = oCount;
-    } catch { unparsed++; }
+    } catch (e) { unparsed++; fnLogError(root, "Census", e, { file: sp(relative(root, lp)) }); }
   }
   supply.lock_formats_examined = ["package-lock.json", "npm-shrinkwrap.json"];
   supply.lockfiles_not_examined = lockPaths.filter((p) => !["package-lock.json", "npm-shrinkwrap.json"].includes(basename(p))).map((p) => sp(relative(root, p))).sort();
@@ -433,7 +532,7 @@ export function fnLockfileByManifest(sRoot: string, aManifests: string[], mNpmLo
     const sDir = resolve(dirname(sManifest));
     let sState = mNpmLockDirs.has(sDir) ? "lockfile present" : "no lockfile";
     for (let sUp = dirname(sDir); sState === "no lockfile" && sDir !== sTop && sUp.startsWith(sTop); sUp = dirname(sUp)) {
-      if (mNpmLockDirs.has(sUp)) sState = `no lockfile in its folder; ancestor folder ${sp(relative(sTop, sUp)) || "."}/ has one (whether it covers this manifest was not checked)`;
+      if (mNpmLockDirs.has(sUp)) sState = `no lockfile in its folder; ancestor folder ${sUp === sTop ? "." : sp(relative(sTop, sUp))}/ has one (whether it covers this manifest was not checked)`;
       if (sUp === sTop) break;
     }
     oOut[sp(relative(sRoot, sManifest))] = sState;
@@ -444,15 +543,32 @@ export function fnLockfileByManifest(sRoot: string, aManifests: string[], mNpmLo
 /** The files a package.json says run: main, module, bin and the string leaves of exports. */
 function fnEntryPoints(pkg: any): string[] {
   const out: string[] = [];
-  const add = (v: unknown, nDepth = 0) => {
+  const add = (v: unknown) => {
     if (typeof v === "string") out.push(v);
-    else if (v && typeof v === "object" && nDepth < 4 && out.length < 200) for (const x of Object.values(v)) add(x, nDepth + 1);
+    else if (v && typeof v === "object") for (const x of Object.values(v)) add(x);
   };
   add(pkg?.main); add(pkg?.module); add(pkg?.bin); add(pkg?.exports);
   return out;
 }
 
-function manifestPosture(root: string, manifests: string[], lockPaths: string[], supply: Record<string, unknown>, io: CensusIo): void {
+/** One exact version, as npm reads it: 1.2.3, with a prerelease part, a build part or both, and an = or v before it. The dash before the prerelease may be missing. */
+const RX_EXACT_VERSION = /^[=v\s]*(\d+)\.(\d+)\.(\d+)(?:-?[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+/** npm takes no version over 256 characters, and no number in it that JavaScript cannot count exactly. */
+export function fnIsExactVersion(sSpec: string): boolean {
+  const s = sSpec.trim(), m = s.length <= 256 ? RX_EXACT_VERSION.exec(s) : null;
+  return m !== null && m.slice(1, 4).every((n) => Number(n) <= Number.MAX_SAFE_INTEGER);
+}
+
+/**
+ * A dependency that does not come from the registry by its own name, by npm's rules: any slash
+ * (owner/repo, a path), a leading dot, a scheme (an npm: alias too), a tarball name, or
+ * user@host:path. A space before a scheme counts only for a git host's short name, as in npm.
+ * workspace: and catalog: are pnpm's and yarn's words for this same repo.
+ */
+const RX_OUTSIDE_DEP = /^(?!(?:workspace|catalog):)(?:.*\/|\.|(?:git\+)?[a-z]+:|\s*(?:github|gitlab|bitbucket|gist|sourcehut):|.*\.(?:tgz|tar\.gz|tar)$|[^@]+@[^:.]+\.[^:]+:.)/is;
+
+/** aAside: the folders this walk really set aside. The name alone does not say so: build/ in an agent home is walked. */
+function manifestPosture(root: string, manifests: string[], lockPaths: string[], aAside: string[], setQueued: Set<string>, supply: Record<string, unknown>, io: CensusIo): void {
   const mNpmLockDirs = new Set(lockPaths.filter((p) => NPM_LOCKS.has(basename(p))).map((p) => resolve(dirname(p))));
   const lifecycle = new Set<string>();
   const entryExcluded = new Set<string>();
@@ -460,24 +576,25 @@ function manifestPosture(root: string, manifests: string[], lockPaths: string[],
   let unparseable = 0, direct = 0, floating = 0, urlDeps = 0;
   for (const pkgPath of manifests) {
     try {
-      const pkg = JSON.parse(io.read(pkgPath).toString("utf8"));
+      const pkg = fnParseJson(io.read(pkgPath).toString("utf8"));
       seen.push(sp(relative(root, pkgPath)));
-      const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}), ...(pkg.peerDependencies ?? {}), ...(pkg.optionalDependencies ?? {}) };
-      direct += Object.keys(deps).length;
-      for (const v of Object.values(deps) as string[]) {
+      // Block by block: one name in two blocks is two entries, so neither hides the other.
+      const deps = [pkg.dependencies, pkg.devDependencies, pkg.peerDependencies, pkg.optionalDependencies].flatMap((o) => (typeof o === "object" ? Object.values(o ?? {}) : []));
+      direct += deps.length;
+      for (const v of deps) {
         if (typeof v !== "string") continue;
         // Anything that is not an exact version is floating: ranges, wildcards, x-ranges,
         // dist-tags, and workspace/catalog indirection all resolve at install time.
-        if (!/^\d+\.\d+\.\d+([-+][\w.-]+)?$/.test(v.trim())) floating++;
-        if (/^(?:git[+:]|ssh:|https?:|file:|github:|gitlab:|bitbucket:|npm:)/.test(v)) urlDeps++;
+        const bOutside = RX_OUTSIDE_DEP.test(v);
+        if (bOutside || !fnIsExactVersion(v)) floating++;
+        if (bOutside) urlDeps++;
       }
       for (const sEntry of fnEntryPoints(pkg)) {
-        const sRel = relative(root, join(dirname(pkgPath), sEntry));
-        if (!sRel.startsWith("..") && sRel.split(/[\\/]/).slice(0, -1).some((x) => SKIP_DIRS.has(x)) && entryExcluded.size < 50) entryExcluded.add(sp(sRel));
+        const sAt = resolve(dirname(pkgPath), `./${sEntry}`);
+        if (!setQueued.has(sAt) && aAside.some((s) => sAt === s || sAt.startsWith(`${s}/`))) entryExcluded.add(sp(relative(resolve(root), sAt)));
       }
-      // The fixed hook word only (preinstall, prepare, ...): the rest of a script name is the file's own text.
-      for (const sc of Object.keys(pkg.scripts ?? {})) { const m = sc.match(/^(?:(?:pre|post)?(?:install|prepare|prepublish)|(?:prepack|postpack|dependencies)(?![\w:-]))/); if (m) lifecycle.add(`${sp(relative(root, pkgPath))}:${m[0]}`); }
-    } catch { unparseable++; }
+      for (const [, sHook] of fnHookPaths(pkg)) lifecycle.add(`${sp(relative(root, pkgPath))}:${sHook}`);
+    } catch (e) { unparseable++; fnLogError(root, "Census", e, { file: sp(relative(root, pkgPath)) }); }
   }
   Object.assign(supply, { floating_ranges: floating, git_or_url_deps: urlDeps, direct_deps: direct });
   supply.manifests_examined = seen.length ? seen : "none";
@@ -488,6 +605,12 @@ function manifestPosture(root: string, manifests: string[], lockPaths: string[],
   if (unparseable) supply.unparseable_manifests = unparseable;
 }
 
+/** A file or a link: a folder that has a lockfile's name is not one. The link is not followed, so it is named and never read. */
+function fnIsLockEntry(sPath: string): boolean {
+  const o = lstatSync(sPath, { throwIfNoEntry: false });
+  return o !== undefined && (o.isFile() || o.isSymbolicLink());
+}
+
 /**
  * Supply-chain posture: pinning is a property of the manifest, not a grep hit.
  * requirements.txt is deliberately NOT a lockfile — it routinely carries floating
@@ -495,23 +618,29 @@ function manifestPosture(root: string, manifests: string[], lockPaths: string[],
  */
 function supplyPosture(root: string, files: string[], textScanned: string[], skippedAll: Walk["skippedAll"], io: CensusIo): Record<string, unknown> {
   const supply: Record<string, unknown> = { lockfile: false, floating_ranges: 0, git_or_url_deps: 0, direct_deps: 0 };
-  const rootLock = ROOT_LOCKS.find((lf) => existsSync(join(root, lf)));
+  const rootLock = ROOT_LOCKS.find((lf) => fnIsLockEntry(join(root, lf)));
   if (rootLock) {
     // "present" and "actually read by this census" are different claims. An oversized or
     // unreadable lockfile would otherwise render as a pinned-looking posture.
     supply.lockfile = rootLock;
-    supply.lockfile_read = textScanned.includes(join(root, rootLock)) || files.includes(join(root, rootLock));
+    supply.lockfile_read = textScanned.includes(join(root, rootLock));
   }
-  const allPaths = [...files, ...skippedAll.filter((x) => x.kind !== "excluded_dir" && x.kind !== "symlink").map((x) => x.path)];
+  const allPaths = [...files, ...skippedAll.filter((x) => x.kind !== "excluded_dir" && x.kind !== "special_file").map((x) => x.path)];
   const lockPaths = allPaths.filter((p) => LOCK_NAMES.has(basename(p)));
-  lockPosture(root, lockPaths, new Set(files), supply, io);
-  manifestPosture(root, files.filter((f) => basename(f) === "package.json"), lockPaths, supply, io);
+  const fnSetOf = (sKind: string) => skippedAll.filter((x) => x.kind === sKind).map((x) => x.path);
+  lockPosture(root, lockPaths, new Set(fnSetOf("too_large")), new Set(textScanned), supply, io);
+  manifestPosture(root, files.filter((f) => basename(f) === "package.json"), lockPaths, fnSetOf("excluded_dir").map((s) => resolve(s)), new Set(files.map((s) => resolve(s))), supply, io);
   return supply;
 }
 
-/** The text of a Git LFS pointer file: the real content lives on an LFS server and was never fetched. */
-export const RX_LFS_POINTER = /^version https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1\r?\n(?:[a-z0-9.-]+ [^\n]*\r?\n){1,8}$/;
+/**
+ * The text of a Git LFS pointer file: the real content lives on an LFS server and was never
+ * fetched. The object id and the size must both be there, and nothing else may be: any other
+ * text would go unscanned. The last newline may be missing.
+ */
+export const RX_LFS_POINTER = /^version https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1\r?\n(?:ext-\d-\w+ sha256:[0-9a-f]{64}\r?\n){0,8}oid sha256:[0-9a-f]{64}\r?\nsize \d+[\r\n]*$/;
 export const N_LFS_POINTER_MAX = 1024;
+export const fnIsLfsPointer = (y: Buffer): boolean => y.length <= N_LFS_POINTER_MAX && RX_LFS_POINTER.test(y.toString("utf8"));
 
 type TreeRecord = { kinds: Map<string, string>; raw: Map<string, string>; source: string };
 const S_NO_TREE_RECORD = "none: not a Contain clone, so git symlinks and submodules are unknown here; LFS pointers are still found by their text";
@@ -551,11 +680,13 @@ function fnRecordedRows(root: string, oTree: TreeRecord, s: Scan): Set<string> {
     }
     const sAbs = resolve(root, sRaw);
     let buf: Buffer | null = null;
+    let nBytes: number | null = null;
     // Read only a regular file inside the clone; anything else keeps its row with a null hash.
     const sRel = relative(resolve(root), sAbs);
     const bInside = sRel !== "" && sRel !== ".." && !sRel.startsWith("../") && !sRel.startsWith("/");
-    try { if (bInside && lstatSync(sAbs).isFile()) buf = s.io.read(sAbs); } catch { /* the row still says what it is */ }
-    s.ledger.push({ file: sShown, bytes: buf?.length ?? null, sha256: buf ? sha256Of(buf) : null, ...audienceOf(sRaw, ""), status: `skipped:${sKind}` });
+    // The candidate picks the size: a git symlink can be a blob of any length.
+    try { if (bInside && lstatSync(sAbs).isFile()) { nBytes = s.io.size(sAbs); if (nBytes <= MAX_HASH_BYTES) buf = s.io.read(sAbs); } } catch (e) { fnLogError(root, "Census", e, { file: sShown }); /* the row still says what it is */ }
+    s.ledger.push({ file: sShown, bytes: nBytes, sha256: buf ? sha256Of(buf) : null, ...audienceOf(sRaw, ""), status: `skipped:${sKind}` });
     aDone.add(sAbs);
   }
   return aDone;
@@ -577,12 +708,19 @@ export function census(root: string, allowUnreadable = false, io: CensusIo = oNo
   if (unreadable.length && !allowUnreadable) throw partialError(unreadable);
 
   Object.assign(skipped, { binary_content: 0, git_symlink: 0, lfs_pointer: 0, submodule: 0 });
-  const s: Scan = { hits: [], textScanned: [], ledger: [], binaryFindings: [], unreadable, skipped, skippedPaths, hitsCapped: [], io };
+  const s: Scan = { hits: [], textScanned: [], ledger: [], binaryFindings: [], unparsed: [], unreadable, skipped, skippedPaths, hitsCapped: [], io };
   // Entries Contain recorded from the tree object: a git symlink checked out as its target
   // text, an LFS pointer, a submodule's empty folder. Ledgered from the record itself, so
   // a folder the walk sets aside cannot hide one.
   const aRecorded = fnRecordedRows(root, oTree, s);
-  ledgerSkipped(root, skippedAll.filter((x) => x.kind === "excluded_dir" || !aRecorded.has(resolve(x.path))), s);
+  // The walk may have set the same file aside too (photo.png as binary_ext): it counts once, as recorded.
+  const fnTwice = (x: Walk["skippedAll"][number]) => x.kind !== "excluded_dir" && aRecorded.has(resolve(x.path));
+  for (const x of skippedAll.filter(fnTwice)) {
+    skipped[x.kind]--;
+    const n = skippedPaths.indexOf(`${x.kind}: ${sp(relative(root, x.path))}`);
+    if (n >= 0) skippedPaths.splice(n, 1);
+  }
+  ledgerSkipped(root, skippedAll.filter((x) => !fnTwice(x)), s);
   for (const f of files) if (!aRecorded.has(resolve(f))) scanFile(root, f, s);
   const supply = supplyPosture(root, files, s.textScanned, skippedAll, io);
 
@@ -604,7 +742,7 @@ export function census(root: string, allowUnreadable = false, io: CensusIo = oNo
     binary_findings: binaryFindings,
     ledger,
     // Disclosed so "0 hits" is never mistaken for "0 risk": these bytes were never read.
-    coverage: { files_queued: files.length, files_text_scanned: textScanned.length, skipped, skipped_examples: skippedPaths, unreadable, partial: unreadable.length > 0, hits_capped: s.hitsCapped, tree_record: oTree.source },
+    coverage: { files_queued: files.length, files_text_scanned: textScanned.length, skipped, skipped_examples: skippedPaths, unreadable, partial: unreadable.length > 0, unparsed: s.unparsed.sort(), hits_capped: s.hitsCapped, tree_record: oTree.source },
     lenses: LENSES.map((l) => ({ name: l.name, label: l.label })),
   };
   // Not part of the JSON: the real path behind every shown one, for AgentText and the id map.
@@ -623,6 +761,7 @@ if (import.meta.main) {
     if (sOut) fnWritePrivateFile(sOut, JSON.stringify(r, null, 2) + "\n");
     // Paths that are not plain names are shown as ids; the map is for the operator, not an agent.
     const sIds = sOut ? fnWritePathIds(dirname(resolve(sOut)), r.path_ids) : null;
+    fnLogResponse(root, "Census", r, !r.coverage.partial);
     const nIds = [...r.path_ids].filter(([k, v]) => k !== v).length;
     if (nIds) console.error(`  ${nIds} path(s) shown as path#<id>: ${sIds ? `map in ${sIds}` : "pass --out to write the id map"} (operator only: it holds the candidate's own names)`);
     if (argv.includes("--json")) { console.log(JSON.stringify(r, null, 2)); process.exit(0); }
@@ -642,12 +781,14 @@ if (import.meta.main) {
     if (skTotal) console.log(`  NOTE: skipped bytes were never read — vendored/minified/binary payloads hide exactly here.`);
     const aEntry = r.supply.entry_points_in_excluded_dirs as string[];
     if (aEntry.length) console.log(`  NOTE: ${aEntry.length} package entry point(s) sit in a folder the census set aside, so shipped code went unread: ${aEntry.slice(0, 5).join("; ")}`);
+    if (r.coverage.unparsed.length) console.log(`  NOT PARSED: what runs on its own is unknown in ${r.coverage.unparsed.length} file(s), read each by hand: ${r.coverage.unparsed.join("; ")}`);
     console.log(`  tree record: ${r.coverage.tree_record}`);
     if (r.coverage.partial) console.log(`  WARNING: PARTIAL census (--allow-unreadable was passed) — treat every lens as under-reported.`);
     console.log(`\n  Hits are LEADS, not findings. Every one must be read in context and`);
     console.log(`  cited file:line before it counts. Zero hits in a lens is not a pass —`);
     console.log(`  it means this grep did not see it; the reader still looks.`);
   } catch (e: any) {
+    fnLogError(root, "Census", e);
     // Our refusals (code 2) are built from shown paths and counts; any other error is its
     // class only, because an fs error message quotes a raw path the candidate chose.
     if (e?.code === 2) { console.error(`CENSUS FAILED: ${e.message}`); process.exit(2); }

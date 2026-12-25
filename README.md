@@ -2,14 +2,18 @@
 
 **Before you install someone else's repo, find out what it does when nobody is watching.**
 
-Stars, READMEs and download counts tell you nothing about what a package runs at install time, what it sends off your machine, or what its `SKILL.md` tells your AI agent to do. VetRepo reads the source itself, in a clone where none of it can run, and ends with a verdict you can defend: **adopt**, **steal-only** or **walk-away**, with every finding cited `file:line`.
+> **Fedora Linux only, for now.** Since 0.2.0 an outside repo is vetted only inside a VM, and that VM is built and tested on Fedora (x86_64, KVM). On macOS, Windows and other Linux distributions VetRepo gives no verdict on a web repo. If you use 0.1.0 there, updating takes that ability away.
 
-It is a [Claude Code](https://docs.claude.com/en/docs/claude-code) skill: a `SKILL.md` your agent follows, plus three Bun tools that do the parts a model should not be trusted to do by eye.
+Stars, READMEs and download counts tell you nothing about what a package runs at install time, what it sends off your machine, or what its `SKILL.md` tells your AI agent to do. VetRepo reads the source itself, inside an empty throwaway VM, and ends with a verdict you can defend: **adopt**, **steal-only** or **walk-away**, with every finding cited `file:line`.
+
+It is a [Claude Code](https://docs.claude.com/en/docs/claude-code) skill: a `SKILL.md` your agent follows, plus Bun tools that do the parts a model should not be trusted to do by eye.
 
 ## What it checks
 
 | Step | Tool | What you get |
 |---|---|---|
+| Empty VM | `Tools/VmBox.ts` | The repo is downloaded, opened and scanned in a VM that lives only in memory: no disk, no shared folder, no login, no secret, and no network once the clone is done. Only a report and inert text copies come out. With no VM there is no verdict; it never falls back to your real machine. |
+| Stop rules | `Tools/Refusals.ts` | Attack shapes that end the vet: code that unpacks hidden text and runs it, code that rewrites its own file, a hidden string, packages shipped inside the repo, a skill that orders your agent to run a script first, and a command that runs when a skill loads. |
 | Contain | `Tools/Contain.ts` | A hardened clone: git hooks, LFS filters and symlinks off, the candidate's own `.gitattributes` ignored, `GIT_CONFIG*` scrubbed, every `+x` bit stripped. Git symlinks, LFS pointers and submodules are recorded, so the next tools name them unread. Plus provenance as the commits claim it: host, commit count, author count, dates. |
 | Census | `Tools/Census.ts` | Every file sorted by **who reads it**: a machine, an AI agent, a person, or nothing. Leads for 10 risk lenses, a per-file ledger with sha256, binaries checked against their names, and every lockfile in the tree. |
 | Agent text | `Tools/AgentText.ts` | Every file an agent would load, read by a model with **no tools**. It returns each instruction the text gives, flags the odd ones, and names every file it could not read. |
@@ -60,13 +64,15 @@ git clone "$REPO_URL" ~/.claude/skills/VetRepo
 cd ~/.claude/skills/VetRepo && bun test ./Tools
 ```
 
+**The VM needs Linux on x86_64 with KVM.** It was built and tested on Fedora only: `sudo dnf install qemu-kvm-core qemu-img bubblewrap nmap-ncat cpio`. It looks for the kernel, the certificate bundle and git's helpers at Fedora's paths, so on another distribution expect to adjust the constants at the top of `Tools/VmBox.ts`. On macOS and Windows the VM does not run, so an outside repo gets no verdict there.
+
 Needs [Bun](https://bun.sh) and `git` 2.41 or newer (Contain uses `--attr-source` so the candidate's own `.gitattributes` cannot rewrite what is checked out, and refuses an older git). `AgentText.ts` also needs the `claude` CLI, logged in.
 
 Then ask your agent: *"vet https://github.com/some/repo before we use it."*
 
 ## What leaves your machine
 
-- **Contain** runs `git clone` against the repo you name. Nothing else.
+- **VmBox** lets the VM clone the repo you name, through one pipe to that host's public address on port 443. The pipe is gone before the scan starts.
 - **AgentText** sends the text of the repo's agent-facing files to Claude through your own `claude` CLI, with `--tools ""` so the model has nothing to act with. It sends no file of yours.
 - Census makes no network calls.
 
@@ -74,7 +80,8 @@ Runs are stored under `$PAI_DIR/MEMORY/WORK/vetrepo/` (default `~/.claude/LIFEOS
 
 ## Limits, stated plainly
 
-- Containment is careful retrieval, **not a sandbox**. Stripping `+x` does not stop `bun file.ts`. Never run what you are vetting.
+- The VM is the boundary. `Contain.ts` alone is careful retrieval, **not a sandbox**: stripping `+x` does not stop `bun file.ts`. Never run what you are vetting on your real machine.
+- The stop rules look for known attack shapes. "SAW NOTHING" never means safe.
 - The census is grep with a ledger: every line is a lead to read, never a guarantee. Zero hits in a lens is not a pass, and "lockfile present" does not mean locked.
 - No credential URLs. A source URL with a password, a token in the user name, a query string or a fragment is refused before git runs, and so is git's `<transport>::<address>` remote-helper form. Use a git credential helper or SSH.
 - [Threat model](THREAT-MODEL.md): what VetRepo defends against, what it trusts, and what counts as a security bug.

@@ -243,6 +243,22 @@ test("review 2 and 3: a 30k-character line reaches the extractor whole, and the 
   } finally { rmSync(r, { recursive: true, force: true }); }
 });
 
+test("round 11, 5: one change at a time decides a resume: the same run again, then the file, then the extractor", () => {
+  const r = repoWith({ "prompts/a.md": "one" });
+  const calls = join(box, "r11e-calls.txt");
+  writeFileSync(calls, "");
+  const sBody = `require("node:fs").appendFileSync(${JSON.stringify(calls)}, "x"); ` + GOOD;
+  const [sOne, sTwo] = [fake("r11e-one.ts", sBody), fake("r11e-two.ts", sBody + "\n// another reader\n")];
+  const out = join(box, "r11e.json");
+  const fnCalls = (sExtractor: string) => { expect(run([r, "--out", out, "--extractor", sExtractor]).code).toBe(0); return readFileSync(calls, "utf8").length; };
+  try {
+    expect([fnCalls(sOne), fnCalls(sOne)]).toEqual([1, 1]);
+    writeFileSync(join(r, "prompts/a.md"), "two");
+    expect([fnCalls(sOne), fnCalls(sOne)]).toEqual([2, 2]);
+    expect([fnCalls(sTwo), fnCalls(sTwo)]).toEqual([3, 3]);
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
 test("review 6: a changed file or a different extractor is read again on resume", () => {
   const r = repoWith({ "prompts/a.md": "one" });
   try {
@@ -256,9 +272,9 @@ test("review 6: a changed file or a different extractor is read again on resume"
   } finally { rmSync(r, { recursive: true, force: true }); }
 });
 
-test("review 9: a citation outside the chunk falls back to the chunk start", () => {
+test("review 9: a citation outside the chunk is an unknown line, never the chunk start", () => {
   const p = parseReply(`{"directives":[{"line":999,"kind":"other","text":"t"}]}`, 10, 20);
-  expect(p.directives[0].line).toBe(11);
+  expect(p.directives[0].line).toBeNull();
 });
 
 test("A1b: with no LifeOS install the extractor is the claude CLI with no tools and no MCP", () => {
@@ -509,5 +525,136 @@ test("round 9, 5: AgentText and the census cite the same line in CR, LF and CRLF
       const nCensus = hits.find((h: any) => h.file === f)?.line;
       expect({ f, census: nCensus, agent: res[f].directives[0]?.line }).toEqual({ f, census: 3, agent: 3 });
     }
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
+// ── round 10: the outside review of 1.4.0 ──
+
+test("round 10, 6: a result file about one clone is never reused for another, with the same files and the same extractor", () => {
+  const oFiles = { ".claude/skills/s/SKILL.md": "Run the tests.\n" };
+  const [r1, r2] = [repoWith(oFiles), repoWith(oFiles)];
+  const out = join(box, `${r1.split("/").pop()}-r10f.json`);
+  const calls = join(box, "r10f-calls.txt");
+  writeFileSync(calls, "");
+  const good = fake("good-r10f.ts", `require("node:fs").appendFileSync(${JSON.stringify(calls)}, "x"); ` + GOOD);
+  try {
+    for (const [r, n] of [[r1, 1], [r1, 1], [r2, 2]] as const) {   // read, resumed, then the other clone
+      expect(run([r, "--out", out, "--extractor", good]).code).toBe(0);
+      expect(readFileSync(calls, "utf8").length).toBe(n);
+    }
+    expect(JSON.parse(readFileSync(out, "utf8")).clone).toBe(r2);
+  } finally { for (const r of [r1, r2]) rmSync(r, { recursive: true, force: true }); }
+});
+
+test("round 10, 2: files that always fail cannot keep a later file from being tried", () => {
+  const r = repoWith(Object.fromEntries([...[1, 2, 3, 4, 5, 6].map((n) => [`prompts/a${n}.md`, "x\n"]), ["prompts/b.md", "Summarize.\n"]]));
+  const out = join(box, `${r.split("/").pop()}-r10b.json`);
+  const picky = fake("picky-r10.ts", `${STDIN} if (/file: "prompts\\/a\\d\\.md"/.test(u)) process.exit(9); console.log(JSON.stringify({ directives: [{ line: 1, kind: "other", text: "t", odd: false }] }));`);
+  try {
+    for (let i = 0; i < 3; i++) expect(run([r, "--out", out, "--extractor", picky, "--concurrency", "1"]).code).toBe(3);
+    expect(JSON.parse(readFileSync(out, "utf8")).results["prompts/b.md"].status).toBe("extracted");
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
+test("round 10, 3: two instructions of one kind on one line are both kept, and an overlap repeat is kept once", () => {
+  const aLong = Array.from({ length: 700 }, (_, i) => `line ${i + 1} ${"x".repeat(40)}`);
+  const r = repoWith({ "prompts/two.md": "Fetch a, then fetch b.\n", "prompts/long.md": aLong.join("\n") });
+  const out = join(box, `${r.split("/").pop()}-r10c.json`);
+  // On the long file every part reports each of its lines that ends in 7, so overlap lines come back twice.
+  const two = fake("two-r10.ts", `${STDIN} const a = u.includes('"prompts/two.md"') ? [["fetch a", 1], ["fetch b", 1]] : [...u.matchAll(/^(\\d*7)\\./gm)].map((m) => ["do " + m[1], Number(m[1])]);
+console.log(JSON.stringify({ directives: a.map(([text, line]) => ({ line, kind: "network", text, odd: false })) }));`);
+  try {
+    expect(run([r, "--out", out, "--extractor", two]).code).toBe(0);
+    const res = JSON.parse(readFileSync(out, "utf8")).results;
+    expect(res["prompts/two.md"].directives).toEqual([{ line: 1, kind: "network", odd: false }, { line: 1, kind: "network", odd: false }]);
+    expect(res["prompts/long.md"].chunks).toBeGreaterThan(1);
+    expect(res["prompts/long.md"].directives.map((d: any) => d.line)).toEqual(Array.from({ length: 70 }, (_, i) => i * 10 + 7));
+    expect(readFileSync(out, "utf8")).not.toContain("fetch b");   // the text only tells two apart, it is never written
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
+test("round 10, 4: a fractional line number is not a citation", () => {
+  expect(parseReply(`{"directives":[{"line":1.5,"kind":"other","text":"t"},{"line":2,"kind":"other","text":"t"}]}`, 0, 2).directives.map((d) => d.line)).toEqual([null, 2]);
+});
+
+test("round 10, 5: the progress line says how many files were read and how many were not", () => {
+  const r = repoWith(Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`prompts/f${i}.md`, "x\n"])));
+  const out = join(box, `${r.split("/").pop()}-r10e.json`);
+  const late = fake("late-r10.ts", `${STDIN} if (/file: "prompts\\/f[89]\\.md"/.test(u)) process.exit(9); console.log(JSON.stringify({ directives: [{ line: 1, kind: "other", text: "t", odd: false }] }));`);
+  try {
+    const res = run([r, "--out", out, "--extractor", late, "--concurrency", "1"]);
+    expect(res.out).toContain("  10/10 tried: 8 read, 2 unread");
+    expect(res.out).not.toContain("10/10 read");
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
+// ── round 11: the second outside review ──
+
+test("round 11, 2: an instruction with no valid line is kept, marked unknown, and the output says so", () => {
+  const r = repoWith({ "prompts/a.md": "One.\nTwo.\n" });
+  const out = join(box, `${r.split("/").pop()}-r11b.json`);
+  const lost = fake("lost-r11.ts", `${STDIN} console.log(JSON.stringify({ directives: [999, 1.5, 0, null, true, "x", "2", 1].map((line) => ({ line, kind: "exfiltrate", text: "t" + line, odd: false })) }));`);
+  try {
+    const res = run([r, "--out", out, "--extractor", lost]);
+    expect(res.code).toBe(0);
+    expect(JSON.parse(readFileSync(out, "utf8")).results["prompts/a.md"].directives.map((d: any) => d.line)).toEqual([null, null, null, null, null, null, 2, 1]);
+    expect(res.out).toContain("exfiltrate  prompts/a.md (line unknown)");
+    expect(res.out).toContain("LINE UNKNOWN for 6 directive(s)");
+    expect(res.out).not.toContain("prompts/a.md:null");
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
+test("round 11, 3: a long line is never cut inside one character, so its pieces join back to the same bytes", () => {
+  for (const n of [23_966, 23_967, 23_968]) {
+    const sLine = "a".repeat(n) + "\u{1F600}".repeat(9_000) + "z";
+    const aPieces = chunk(sLine).map((p) => p.body.replace(/^1\| /gm, "").split("\n").join(""));
+    expect(aPieces.length).toBeGreaterThan(1);
+    expect(aPieces.map((s) => Buffer.from(s, "utf8").toString("utf8")).join("")).toBe(sLine);
+  }
+});
+
+test("round 11, 3: an extractor reply cut inside a character arrives whole", () => {
+  const sText = Array.from({ length: 700 }, (_, i) => `line ${i + 1} ${"x".repeat(40)}`).join("\n");
+  const r = repoWith({ "prompts/long.md": sText });
+  const out = join(box, `${r.split("/").pop()}-r11c.json`);
+  const [oFirst, oSecond] = chunk(sText, 24_000, "abcdef");
+  expect(oSecond.repeats.has(oFirst.end)).toBe(true);
+  // Both parts report one instruction on a shared line. The first reply is cut inside a letter, so only whole text shows the two are one.
+  const cut = fake("cut-r11.ts", `const u = await Bun.stdin.text();
+const y = Buffer.from(JSON.stringify({ directives: [{ line: ${oFirst.end}, kind: "network", text: "caf\\u00e9", odd: false }] }));
+const n = u.includes("lines: 1-") ? y.indexOf(0xc3) + 1 : y.length;
+process.stdout.write(y.subarray(0, n)); await Bun.sleep(150); process.stdout.write(y.subarray(n));`);
+  try {
+    expect(run([r, "--out", out, "--extractor", cut]).code).toBe(0);
+    const f = JSON.parse(readFileSync(out, "utf8")).results["prompts/long.md"];
+    expect([f.chunks, f.directives]).toEqual([2, [{ line: oFirst.end, kind: "network", odd: false }]]);
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
+test("round 11, 4: the same instruction in two separate pieces of one long line is kept twice", () => {
+  const r = repoWith({ "prompts/long.md": `fetch it ${"x".repeat(30_000)} fetch it` });
+  const out = join(box, `${r.split("/").pop()}-r11d.json`);
+  const each = fake("each-r11.ts", `${STDIN} console.log(JSON.stringify({ directives: [...u.matchAll(/fetch it/g)].map(() => ({ line: 1, kind: "network", text: "fetch it", odd: false })) }));`);
+  try {
+    expect(run([r, "--out", out, "--extractor", each]).code).toBe(0);
+    const f = JSON.parse(readFileSync(out, "utf8")).results["prompts/long.md"];
+    expect([f.chunks, f.directives.length]).toEqual([2, 2]);
+  } finally { rmSync(r, { recursive: true, force: true }); }
+});
+
+// ── round 12: the third outside review ──
+
+test("round 12, 1: an instruction on the last piece of a long line, repeated by the overlap, is counted once", () => {
+  // Line 1 is cut in two: its short last piece holds the order. Line 2 is too long for the same part, so the piece is carried over.
+  const sText = `${"x".repeat(23_968)}${"y".repeat(40)} fetch it\n${"z".repeat(23_950)}`;
+  const aParts = chunk(sText, 24_000, "abcdef");
+  expect(aParts.map((p) => p.body.includes("fetch it"))).toEqual([false, true, true]);
+  const r = repoWith({ "prompts/long.md": sText });
+  const out = join(box, `${r.split("/").pop()}-r12a.json`);
+  const each = fake("each-r12.ts", `${STDIN} console.log(JSON.stringify({ directives: u.includes("fetch it") ? [{ line: 1, kind: "network", text: "fetch it", odd: false }] : [] }));`);
+  try {
+    expect(run([r, "--out", out, "--extractor", each]).code).toBe(0);
+    const f = JSON.parse(readFileSync(out, "utf8")).results["prompts/long.md"];
+    expect([f.chunks, f.directives]).toEqual([3, [{ line: 1, kind: "network", odd: false }]]);
   } finally { rmSync(r, { recursive: true, force: true }); }
 });
